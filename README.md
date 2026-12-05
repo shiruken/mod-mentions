@@ -10,8 +10,8 @@ Get notified about moderator username mentions in your subreddit and (optionally
 * Automatically handles changes to your mod team - No input required!
   * Easily exclude moderators
 * Monitors posts and comments (both new and edited)
-* Action identified content (Report, Lock, and Remove)
-* Notifications via Modmail, Slack, or Discord
+* Action identified content (Report, Filter to ModQueue, Lock, and Remove)
+* Notifications via Modmail, Slack, and/or Discord
 * Tracks users to identify repeat offenders
   * Top 10 report delivered via Modmail
 
@@ -23,11 +23,14 @@ Get notified about moderator username mentions in your subreddit and (optionally
   * When enabled, "Hey u/spez" will trigger the app but "Hey spez" will not. When disabled, both phrases will trigger the app.
 * **Excluded Moderators:** Ignore mentions of these moderators, entered as a comma-separated list (e.g. `spez, kn0thing, KeyserSosa`)
   * AutoModerator and the app account (`u/mod-mentions`) are automatically excluded
-* **Actions:** Moderator actions (report, lock, and remove) to take on content that mentions a subreddit moderator
-* **Notifications**
+* **Actions:** Moderator actions (report, filter to ModQueue, lock, and remove) to take on content that mentions a subreddit moderator
+  * **Filter Content** is ignored if **Remove Content** is also enabled
+* **Modmail**
   * **Send Modmail:** Send notification via Modmail
-  * **Webhook URL:** Send notification to Slack or Discord via webhook
-    * [Slack: Sending messages using Incoming Webhooks](https://api.slack.com/messaging/webhooks)
+  * **Send to Notifications Folder:** Route Modmail alerts into the Modmail Notifications folder
+* **Slack or Discord**
+  * **Webhook URLs:** Enter one or more comma-separated Slack or Discord webhook URLs
+    * [Slack: Sending messages using incoming webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/)
     * [Discord: Intro to Webhooks](https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks)
 
 ## Notifications

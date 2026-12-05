@@ -14,7 +14,7 @@ If you configure webhook notifications, [Slack](https://slack.com/terms-of-servi
 
 Subreddit moderators who install Moderator Mentions are responsible for:
 
-* Configuring installation settings (including any automated moderation actions such as reporting, locking, or removing content) and keeping any Slack or Discord webhook URLs private.
+* Configuring installation settings (including any automated moderation actions such as reporting, filtering, locking, or removing content) and keeping any Slack or Discord webhook URLs private.
 * Making sure any external channels receiving notifications follow applicable platform rules.
 
 ## Disclaimer
