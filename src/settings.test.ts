@@ -45,6 +45,11 @@ describe("settings", () => {
     expect(reportContent?.type).toBe("boolean");
     expect(reportContent?.defaultValue).toBe(false);
 
+    const filterContent = findNamedField("filterContent");
+    expect(filterContent).toBeDefined();
+    expect(filterContent?.type).toBe("boolean");
+    expect(filterContent?.defaultValue).toBe(false);
+
     const lockContent = findNamedField("lockContent");
     expect(lockContent).toBeDefined();
     expect(lockContent?.type).toBe("boolean");
@@ -154,6 +159,7 @@ describe("settings", () => {
       requirePrefix: true,
       excludedMods: "",
       reportContent: false,
+      filterContent: false,
       lockContent: false,
       removeContent: false,
       modmailContent: false,
@@ -163,6 +169,7 @@ describe("settings", () => {
 
     it("returns true when any action or notification is enabled", () => {
       expect(hasEnabledActionOrNotification({ ...baseSettings, reportContent: true })).toBe(true);
+      expect(hasEnabledActionOrNotification({ ...baseSettings, filterContent: true })).toBe(true);
       expect(hasEnabledActionOrNotification({ ...baseSettings, lockContent: true })).toBe(true);
       expect(hasEnabledActionOrNotification({ ...baseSettings, removeContent: true })).toBe(true);
       expect(hasEnabledActionOrNotification({ ...baseSettings, modmailContent: true })).toBe(true);
@@ -186,6 +193,7 @@ describe("settings", () => {
         requirePrefix: true,
         excludedMods: "",
         reportContent: false,
+        filterContent: false,
         lockContent: false,
         removeContent: false,
         modmailContent: true,

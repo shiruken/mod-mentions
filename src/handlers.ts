@@ -16,6 +16,8 @@ const TRUNCATION_SUFFIX = " [Truncated]";
 const MODMAIL_BODY_MAX_LENGTH = 9000;
 const SLACK_CONTEXT_MAX_LENGTH = 3000;
 const DISCORD_FIELD_MAX_LENGTH = 1024;
+const ACTION_ATTEMPTS = 2;
+const ACTION_RETRY_DELAY_MS = 1000;
 
 /**
  * Checks post for moderator mentions
@@ -170,12 +172,11 @@ async function checkModMention(id: string, authorName: string, text: string, con
       .catch((e) => logger.action.error(`Error locking ${object.id}`, e));
   }
 
-  // Remove Content
+  // Remove or Filter Content (with single retry on transient errors)
   if (settings.removeContent) {
-    await object
-      .remove()
-      .then(() => logger.action.info(`Removed ${object.id}`))
-      .catch((e) => logger.action.error(`Error removing ${object.id}`, e));
+    await removeWithRetry(object);
+  } else if (settings.filterContent) {
+    await filterWithRetry(object, `Mentions moderator${is_plural ? "s" : ""} ${formattedMods}`);
   }
 
   // Send Modmail
@@ -463,6 +464,59 @@ async function refreshModerators(context: TriggerContext): Promise<string[]> {
   moderators.push(`${subreddit.name}-ModTeam`); // Include subreddit team account
   await storeModerators(moderators, context);
   return moderators;
+}
+
+/**
+ * Pause execution for specified milliseconds
+ * @param ms Milliseconds to sleep
+ */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Remove a post or comment, retrying once after a short delay on transient failure
+ * @param object The Post or Comment to remove
+ */
+async function removeWithRetry(object: Post | Comment): Promise<void> {
+  for (let attempt = 1; attempt <= ACTION_ATTEMPTS; attempt++) {
+    try {
+      await object.remove();
+      logger.action.info(`Removed ${object.id}`);
+      return;
+    } catch (e) {
+      logger.action.error(
+        `Error removing ${object.id} (attempt ${attempt}/${ACTION_ATTEMPTS})`,
+        e
+      );
+      if (attempt < ACTION_ATTEMPTS) {
+        await sleep(ACTION_RETRY_DELAY_MS);
+      }
+    }
+  }
+}
+
+/**
+ * Filter a post or comment to the ModQueue, retrying once after a short delay on transient failure
+ * @param object The Post or Comment to filter
+ * @param reason Moderator-facing reason for filtering
+ */
+async function filterWithRetry(object: Post | Comment, reason: string): Promise<void> {
+  for (let attempt = 1; attempt <= ACTION_ATTEMPTS; attempt++) {
+    try {
+      await object.filter({ reason });
+      logger.action.info(`Filtered ${object.id}`);
+      return;
+    } catch (e) {
+      logger.action.error(
+        `Error filtering ${object.id} (attempt ${attempt}/${ACTION_ATTEMPTS})`,
+        e
+      );
+      if (attempt < ACTION_ATTEMPTS) {
+        await sleep(ACTION_RETRY_DELAY_MS);
+      }
+    }
+  }
 }
 
 /**

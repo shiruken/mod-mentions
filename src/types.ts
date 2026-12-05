@@ -8,6 +8,8 @@ export type Settings = {
   requirePrefix: boolean;
   /** Enable content reporting */
   reportContent: boolean;
+  /** Enable content filtering to ModQueue */
+  filterContent: boolean;
   /** Enable content locking */
   lockContent: boolean;
   /** Enable content removal */

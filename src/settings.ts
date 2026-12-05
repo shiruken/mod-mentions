@@ -29,6 +29,13 @@ export const configSettings: SettingsFormField[] = [
       },
       {
         type: 'boolean',
+        name: 'filterContent',
+        label: 'Filter Content',
+        helpText: 'Filter content that mentions a subreddit moderator to the ModQueue for review (ignored if Remove Content is enabled)',
+        defaultValue: false,
+      },
+      {
+        type: 'boolean',
         name: 'lockContent',
         label: 'Lock Content',
         helpText: 'Lock content that mentions a subreddit moderator',
@@ -125,6 +132,7 @@ function validateWebhookURL(event: SettingsFormFieldValidatorEvent<string>): voi
 export function hasEnabledActionOrNotification(settings: Settings): boolean {
   return Boolean(
     settings.reportContent ||
+      settings.filterContent ||
       settings.lockContent ||
       settings.removeContent ||
       settings.modmailContent ||

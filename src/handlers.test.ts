@@ -22,6 +22,7 @@ const DEFAULT_SETTINGS: Settings = {
   requirePrefix: true,
   excludedMods: "",
   reportContent: false,
+  filterContent: false,
   lockContent: false,
   removeContent: false,
   modmailContent: true,
@@ -50,6 +51,7 @@ function makeMockPost(overrides: Record<string, unknown> = {}) {
     permalink: "/r/testsub/comments/post123/post_title/",
     lock: vi.fn().mockResolvedValue(undefined),
     remove: vi.fn().mockResolvedValue(undefined),
+    filter: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
 }
@@ -64,6 +66,7 @@ function makeMockComment(overrides: Record<string, unknown> = {}) {
     permalink: "/r/testsub/comments/post123/post_title/comm123/",
     lock: vi.fn().mockResolvedValue(undefined),
     remove: vi.fn().mockResolvedValue(undefined),
+    filter: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
 }
@@ -136,6 +139,7 @@ describe("handlers", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -480,10 +484,11 @@ describe("handlers", () => {
   });
 
   describe("moderation actions", () => {
-    it("reports, locks, and removes content when all actions are enabled", async () => {
+    it("reports, locks, and removes content when all actions are enabled (remove takes precedence over filter)", async () => {
       const { context, reddit, post } = createMockContext({
         settings: {
           reportContent: true,
+          filterContent: true,
           lockContent: true,
           removeContent: true,
           modmailContent: false,
@@ -502,8 +507,46 @@ describe("handlers", () => {
         reason: "Mentions moderators u/mod1 and u/mod2",
       });
       expect(post.lock).toHaveBeenCalled();
-      expect(post.remove).toHaveBeenCalled();
+      expect(post.remove).toHaveBeenCalledTimes(1);
+      expect(post.filter).not.toHaveBeenCalled();
       expect(reddit.modMail.createModInboxConversation).not.toHaveBeenCalled();
+    });
+
+    it("filters content to ModQueue when filterContent is enabled and removeContent is disabled", async () => {
+      const { context, post } = createMockContext({
+        settings: {
+          filterContent: true,
+          removeContent: false,
+          modmailContent: false,
+        },
+      });
+
+      await onPostEvent(
+        {
+          author: { name: "testuser" },
+          post: { id: "t3_post123", title: "u/mod1 and u/mod2", selftext: "" },
+        } as unknown as PostSubmit,
+        context
+      );
+
+      expect(post.filter).toHaveBeenCalledWith({
+        reason: "Mentions moderators u/mod1 and u/mod2",
+      });
+      expect(post.remove).not.toHaveBeenCalled();
+
+      const ctx2 = createMockContext({
+        settings: { filterContent: true, modmailContent: false },
+      });
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "Hello u/mod1" },
+        } as unknown as CommentSubmit,
+        ctx2.context
+      );
+      expect(ctx2.comment.filter).toHaveBeenCalledWith({
+        reason: "Mentions moderator u/mod1",
+      });
     });
 
     it("uses singular report reason for a single mentioned moderator", async () => {
@@ -524,7 +567,71 @@ describe("handlers", () => {
       });
     });
 
-    it("logs errors if report, lock, or remove fail", async () => {
+    it("retries remove once on transient error and succeeds", async () => {
+      vi.useFakeTimers();
+      const comment = makeMockComment({
+        remove: vi
+          .fn()
+          .mockRejectedValueOnce(new Error("transient remove error"))
+          .mockResolvedValueOnce(undefined),
+      });
+      const { context } = createMockContext({
+        comment,
+        settings: { removeContent: true, modmailContent: false },
+      });
+
+      const promise = onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+      await vi.runAllTimersAsync();
+      await promise;
+
+      expect(comment.remove).toHaveBeenCalledTimes(2);
+      expect(console.error).toHaveBeenCalledWith(
+        "[action] Error removing t1_comm123 (attempt 1/2)",
+        expect.objectContaining({ message: "transient remove error" })
+      );
+      expect(console.log).toHaveBeenCalledWith("[action] Removed t1_comm123");
+    });
+
+    it("retries filter once on transient error and logs both attempts if both fail", async () => {
+      vi.useFakeTimers();
+      const filterErr = new Error("filter failed");
+      const comment = makeMockComment({
+        filter: vi.fn().mockRejectedValue(filterErr),
+      });
+      const { context } = createMockContext({
+        comment,
+        settings: { filterContent: true, modmailContent: false },
+      });
+
+      const promise = onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+      await vi.runAllTimersAsync();
+      await promise;
+
+      expect(comment.filter).toHaveBeenCalledTimes(2);
+      expect(console.error).toHaveBeenCalledWith(
+        "[action] Error filtering t1_comm123 (attempt 1/2)",
+        filterErr
+      );
+      expect(console.error).toHaveBeenCalledWith(
+        "[action] Error filtering t1_comm123 (attempt 2/2)",
+        filterErr
+      );
+    });
+
+    it("logs errors if report, lock, or remove fail on all attempts", async () => {
+      vi.useFakeTimers();
       const reportErr = new Error("report failed");
       const lockErr = new Error("lock failed");
       const removeErr = new Error("remove failed");
@@ -543,17 +650,26 @@ describe("handlers", () => {
       });
       reddit.report.mockRejectedValue(reportErr);
 
-      await onCommentEvent(
+      const promise = onCommentEvent(
         {
           author: { name: "testuser" },
           comment: { id: "t1_comm123", body: "u/mod1" },
         } as unknown as CommentSubmit,
         context
       );
+      await vi.runAllTimersAsync();
+      await promise;
 
       expect(console.error).toHaveBeenCalledWith("[action] Error reporting t1_comm123", reportErr);
       expect(console.error).toHaveBeenCalledWith("[action] Error locking t1_comm123", lockErr);
-      expect(console.error).toHaveBeenCalledWith("[action] Error removing t1_comm123", removeErr);
+      expect(console.error).toHaveBeenCalledWith(
+        "[action] Error removing t1_comm123 (attempt 1/2)",
+        removeErr
+      );
+      expect(console.error).toHaveBeenCalledWith(
+        "[action] Error removing t1_comm123 (attempt 2/2)",
+        removeErr
+      );
     });
   });
 
