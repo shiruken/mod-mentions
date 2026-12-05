@@ -1,0 +1,898 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  generateLeaderboard,
+  onAppChanged,
+  onCommentEvent,
+  onModAction,
+  onPostEvent,
+} from "./handlers.js";
+import type { Context, MenuItemOnPressEvent, TriggerContext } from "@devvit/public-api";
+import type {
+  AppInstall,
+  AppUpgrade,
+  CommentSubmit,
+  CommentUpdate,
+  ModAction,
+  PostSubmit,
+  PostUpdate,
+} from "@devvit/protos";
+import type { Settings, User } from "./types.js";
+
+const DEFAULT_SETTINGS: Settings = {
+  requirePrefix: true,
+  excludedMods: "",
+  reportContent: false,
+  lockContent: false,
+  removeContent: false,
+  modmailContent: true,
+  webhookURL: "",
+};
+
+function makeAsyncIterable<T>(items: T[]): AsyncIterable<T> {
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const item of items) {
+        yield item;
+      }
+    },
+  };
+}
+
+function makeMockPost(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "t3_post123",
+    title: "Post Title",
+    body: "Post body mentioning u/mod1",
+    authorName: "testuser",
+    subredditName: "testsub",
+    subredditId: "t5_sub123",
+    permalink: "/r/testsub/comments/post123/post_title/",
+    lock: vi.fn().mockResolvedValue(undefined),
+    remove: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
+  };
+}
+
+function makeMockComment(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "t1_comm123",
+    body: "Comment body mentioning u/mod1",
+    authorName: "testuser",
+    subredditName: "testsub",
+    subredditId: "t5_sub123",
+    permalink: "/r/testsub/comments/post123/post_title/comm123/",
+    lock: vi.fn().mockResolvedValue(undefined),
+    remove: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
+  };
+}
+
+interface MockContextOptions {
+  settings?: Partial<Settings>;
+  mods?: string | undefined;
+  user?: User | undefined;
+  post?: ReturnType<typeof makeMockPost>;
+  comment?: ReturnType<typeof makeMockComment>;
+  subredditModerators?: Array<{ username: string }>;
+}
+
+function createMockContext(options: MockContextOptions = {}) {
+  const settings: Settings = { ...DEFAULT_SETTINGS, ...options.settings };
+  const post = options.post ?? makeMockPost();
+  const comment = options.comment ?? makeMockComment();
+  const modList = options.subredditModerators ?? [{ username: "mod1" }, { username: "mod2" }];
+
+  const redis = {
+    hGet: vi.fn().mockResolvedValue(options.user ? JSON.stringify(options.user) : undefined),
+    hSet: vi.fn().mockResolvedValue(1),
+    hGetAll: vi.fn().mockResolvedValue({}),
+    get: vi.fn().mockResolvedValue("mods" in options ? options.mods : "mod1,mod2,mod3,testsub-ModTeam"),
+    set: vi.fn().mockResolvedValue("OK"),
+    del: vi.fn().mockResolvedValue(1),
+  };
+
+  const subreddit = {
+    id: "t5_sub123",
+    name: "testsub",
+    getModerators: vi.fn().mockReturnValue(makeAsyncIterable(modList)),
+  };
+
+  const reddit = {
+    getPostById: vi.fn().mockResolvedValue(post),
+    getCommentById: vi.fn().mockResolvedValue(comment),
+    getCurrentSubreddit: vi.fn().mockResolvedValue(subreddit),
+    getCurrentUsername: vi.fn().mockResolvedValue("requester_mod"),
+    report: vi.fn().mockResolvedValue(undefined),
+    modMail: {
+      createModInboxConversation: vi.fn().mockResolvedValue({}),
+    },
+  };
+
+  const ui = {
+    showToast: vi.fn(),
+  };
+
+  const context = {
+    redis,
+    reddit,
+    settings: {
+      getAll: vi.fn().mockResolvedValue(settings),
+    },
+    ui,
+  } as unknown as TriggerContext & Context;
+
+  return { context, redis, reddit, subreddit, post, comment, ui };
+}
+
+describe("handlers", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("ok", { status: 200 })));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  describe("onPostEvent", () => {
+    it("throws when authorName is missing", async () => {
+      const { context } = createMockContext();
+
+      await expect(onPostEvent({} as PostSubmit, context)).rejects.toThrow(
+        "Missing authorName in onPostEvent"
+      );
+      await expect(onPostEvent({ author: {} } as PostSubmit, context)).rejects.toThrow(
+        "Missing authorName in onPostEvent"
+      );
+    });
+
+    it("ignores posts by AutoModerator", async () => {
+      const { context, redis } = createMockContext();
+
+      await onPostEvent(
+        {
+          author: { name: "AutoModerator" },
+          post: { id: "t3_auto", title: "u/mod1", selftext: "" },
+        } as unknown as PostSubmit,
+        context
+      );
+
+      expect(redis.hGet).not.toHaveBeenCalled();
+    });
+
+    it("throws when post is missing", async () => {
+      const { context } = createMockContext();
+
+      await expect(
+        onPostEvent({ author: { name: "testuser" } } as unknown as PostSubmit, context)
+      ).rejects.toThrow("Missing post in onPostEvent");
+    });
+
+    it("detects mentions in post title and selftext for PostSubmit and PostUpdate", async () => {
+      const { context, reddit } = createMockContext();
+
+      await onPostEvent(
+        {
+          author: { name: "testuser" },
+          post: { id: "t3_post123", title: "Hey u/mod1", selftext: "nothing here" },
+        } as unknown as PostSubmit,
+        context
+      );
+      expect(reddit.getPostById).toHaveBeenCalledWith("t3_post123");
+
+      const ctx2 = createMockContext();
+      await onPostEvent(
+        {
+          author: { name: "testuser" },
+          post: { id: "t3_post456", title: "Normal title", selftext: "Edited to ping /u/mod2" },
+        } as unknown as PostUpdate,
+        ctx2.context
+      );
+      expect(ctx2.reddit.getPostById).toHaveBeenCalledWith("t3_post456");
+    });
+  });
+
+  describe("onCommentEvent", () => {
+    it("throws when authorName is missing", async () => {
+      const { context } = createMockContext();
+
+      await expect(onCommentEvent({} as CommentSubmit, context)).rejects.toThrow(
+        "Missing authorName in onCommentEvent"
+      );
+    });
+
+    it("ignores comments by AutoModerator", async () => {
+      const { context, redis } = createMockContext();
+
+      await onCommentEvent(
+        {
+          author: { name: "AutoModerator" },
+          comment: { id: "t1_auto", body: "u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(redis.hGet).not.toHaveBeenCalled();
+    });
+
+    it("throws when comment is missing", async () => {
+      const { context } = createMockContext();
+
+      await expect(
+        onCommentEvent({ author: { name: "testuser" } } as unknown as CommentSubmit, context)
+      ).rejects.toThrow("Missing comment in onCommentEvent");
+    });
+
+    it("detects mentions in CommentSubmit and CommentUpdate", async () => {
+      const { context, reddit } = createMockContext();
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "Calling u/mod1!" },
+        } as unknown as CommentUpdate,
+        context
+      );
+
+      expect(reddit.getCommentById).toHaveBeenCalledWith("t1_comm123");
+    });
+  });
+
+  describe("mention detection and filtering", () => {
+    it("skips content already tracked in user history", async () => {
+      const { context, reddit } = createMockContext({
+        user: { count: 1, objects: ["t1_comm123"] },
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "Hello u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(reddit.getCommentById).not.toHaveBeenCalled();
+      expect(console.log).toHaveBeenCalledWith(
+        "t1_comm123 by u/testuser already tracked. Skipping."
+      );
+    });
+
+    it("refreshes cached modlist when cache is empty", async () => {
+      const { context, redis, reddit, subreddit } = createMockContext({
+        mods: undefined,
+        subredditModerators: [{ username: "mod1" }],
+      });
+      redis.get
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce("mod1,testsub-ModTeam");
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "Hello u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(subreddit.getModerators).toHaveBeenCalledWith({ pageSize: 500 });
+      expect(redis.set).toHaveBeenCalledWith("mods", "mod1,testsub-ModTeam");
+      expect(reddit.getCommentById).toHaveBeenCalledWith("t1_comm123");
+    });
+
+    it("throws when modlist cache remains empty after refresh", async () => {
+      const { context, redis } = createMockContext({
+        mods: undefined,
+        subredditModerators: [{ username: "mod1" }],
+      });
+      redis.get.mockResolvedValue(undefined);
+
+      await expect(
+        onCommentEvent(
+          {
+            author: { name: "testuser" },
+            comment: { id: "t1_comm123", body: "Hello u/mod1" },
+          } as unknown as CommentSubmit,
+          context
+        )
+      ).rejects.toThrow("Modlist refresh failed");
+    });
+
+    it("excludes configured mods, AutoModerator, mod-mentions, and self-mentions", async () => {
+      const { context, reddit } = createMockContext({
+        mods: "mod1,mod2,mod3,mod-mentions,AutoModerator",
+        settings: { excludedMods: "u/Mod1, /u/otherMod " },
+      });
+
+      // Mentioning excluded mod1, self (mod2), AutoModerator, and mod-mentions should not trigger
+      await onCommentEvent(
+        {
+          author: { name: "mod2" },
+          comment: {
+            id: "t1_comm123",
+            body: "u/mod1 u/mod2 u/AutoModerator u/mod-mentions",
+          },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(reddit.getCommentById).not.toHaveBeenCalled();
+    });
+
+    it("throws when all moderators are excluded", async () => {
+      const { context } = createMockContext({
+        mods: "mod1,AutoModerator,mod-mentions",
+        settings: { excludedMods: "u/mod1" },
+      });
+
+      await expect(
+        onCommentEvent(
+          {
+            author: { name: "testuser" },
+            comment: { id: "t1_comm123", body: "Hello u/mod1" },
+          } as unknown as CommentSubmit,
+          context
+        )
+      ).rejects.toThrow("All moderators are excluded: mod1, mod-mentions, automoderator, testuser");
+    });
+
+    it("enforces u/ prefix and exact boundaries when requirePrefix is true", async () => {
+      const { context, reddit } = createMockContext({
+        mods: "mod1",
+        settings: { requirePrefix: true },
+      });
+
+      // Should NOT match bare name, partial prefix, or partial suffix
+      for (const body of ["Hey mod1", "Hey u/mod1_bot", "Hey foo_u/mod1", "Hey u/mod1/extra"]) {
+        await onCommentEvent(
+          {
+            author: { name: "testuser" },
+            comment: { id: "t1_nomatch", body },
+          } as unknown as CommentSubmit,
+          context
+        );
+      }
+      expect(reddit.getCommentById).not.toHaveBeenCalled();
+
+      // Should match case-insensitively with u/ or /u/ and punctuation
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_match", body: "(hey /U/MOD1!)" },
+        } as unknown as CommentSubmit,
+        context
+      );
+      expect(reddit.getCommentById).toHaveBeenCalledWith("t1_match");
+    });
+
+    it("matches bare usernames without prefix when requirePrefix is false", async () => {
+      const { context, reddit } = createMockContext({
+        mods: "mod1",
+        settings: { requirePrefix: false },
+      });
+
+      // Still should not match partial usernames
+      for (const body of ["mod1_bot", "supermod1", "mod1/path"]) {
+        await onCommentEvent(
+          {
+            author: { name: "testuser" },
+            comment: { id: "t1_nomatch", body },
+          } as unknown as CommentSubmit,
+          context
+        );
+      }
+      expect(reddit.getCommentById).not.toHaveBeenCalled();
+
+      // Matches bare username
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_match", body: "Hey mod1, check this out" },
+        } as unknown as CommentSubmit,
+        context
+      );
+      expect(reddit.getCommentById).toHaveBeenCalledWith("t1_match");
+    });
+
+    it("detects subreddit-ModTeam mentions", async () => {
+      const { context, reddit } = createMockContext({
+        mods: "mod1,testsub-ModTeam",
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "Paging u/testsub-ModTeam" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(reddit.getCommentById).toHaveBeenCalledWith("t1_comm123");
+      expect(reddit.modMail.createModInboxConversation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bodyMarkdown: expect.stringContaining("u/testsub-ModTeam"),
+        })
+      );
+    });
+  });
+
+  describe("moderation actions", () => {
+    it("reports, locks, and removes content when all actions are enabled", async () => {
+      const { context, reddit, post } = createMockContext({
+        settings: {
+          reportContent: true,
+          lockContent: true,
+          removeContent: true,
+          modmailContent: false,
+        },
+      });
+
+      await onPostEvent(
+        {
+          author: { name: "testuser" },
+          post: { id: "t3_post123", title: "u/mod1 and u/mod2", selftext: "" },
+        } as unknown as PostSubmit,
+        context
+      );
+
+      expect(reddit.report).toHaveBeenCalledWith(post, {
+        reason: "Mentions moderators u/mod1 and u/mod2",
+      });
+      expect(post.lock).toHaveBeenCalled();
+      expect(post.remove).toHaveBeenCalled();
+      expect(reddit.modMail.createModInboxConversation).not.toHaveBeenCalled();
+    });
+
+    it("uses singular report reason for a single mentioned moderator", async () => {
+      const { context, reddit, comment } = createMockContext({
+        settings: { reportContent: true, modmailContent: false },
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "Hello u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(reddit.report).toHaveBeenCalledWith(comment, {
+        reason: "Mentions moderator u/mod1",
+      });
+    });
+
+    it("logs errors if report, lock, or remove fail", async () => {
+      const reportErr = new Error("report failed");
+      const lockErr = new Error("lock failed");
+      const removeErr = new Error("remove failed");
+      const comment = makeMockComment({
+        lock: vi.fn().mockRejectedValue(lockErr),
+        remove: vi.fn().mockRejectedValue(removeErr),
+      });
+      const { context, reddit } = createMockContext({
+        comment,
+        settings: {
+          reportContent: true,
+          lockContent: true,
+          removeContent: true,
+          modmailContent: false,
+        },
+      });
+      reddit.report.mockRejectedValue(reportErr);
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(console.error).toHaveBeenCalledWith("Error reporting t1_comm123", reportErr);
+      expect(console.error).toHaveBeenCalledWith("Error locking t1_comm123", lockErr);
+      expect(console.error).toHaveBeenCalledWith("Error removing t1_comm123", removeErr);
+    });
+  });
+
+  describe("notifications", () => {
+    it("sends Modmail for a post with title, multiline body, and repeat offender footer", async () => {
+      const post = makeMockPost({
+        title: "Need help",
+        body: "Line one\nLine two u/mod1 u/mod2 u/mod3",
+      });
+      const { context, reddit, redis } = createMockContext({
+        post,
+        user: { count: 2, objects: ["t1_prev1", "t1_prev2"] },
+        settings: { modmailContent: true },
+      });
+
+      await onPostEvent(
+        {
+          author: { name: "testuser" },
+          post: { id: "t3_post123", title: post.title, selftext: post.body },
+        } as unknown as PostSubmit,
+        context
+      );
+
+      expect(redis.hSet).toHaveBeenCalledWith("users", {
+        testuser: JSON.stringify({
+          count: 3,
+          objects: ["t1_prev1", "t1_prev2", "t3_post123"],
+        }),
+      });
+      expect(reddit.modMail.createModInboxConversation).toHaveBeenCalledWith({
+        subredditId: "t5_sub123",
+        subject: "Moderators Mentioned",
+        bodyMarkdown:
+          "The moderators u/mod1, u/mod2, and u/mod3 have been mentioned in a post:\n\n" +
+          "* **Link:** https://www.reddit.com/r/testsub/comments/post123/post_title/\n\n" +
+          "* **User:** u/testuser\n\n" +
+          "* **Title:** Need help\n\n" +
+          "* **Body:** \n > Line one\n> Line two u/mod1 u/mod2 u/mod3\n\n" +
+          "^(u/testuser has mentioned r/testsub moderators 3 times)",
+      });
+    });
+
+    it("sends Modmail for a link post without body and omits repeat footer on first mention", async () => {
+      const post = makeMockPost({ title: "Link post u/mod1", body: "" });
+      const { context, reddit } = createMockContext({
+        post,
+        settings: { modmailContent: true },
+      });
+
+      await onPostEvent(
+        {
+          author: { name: "testuser" },
+          post: { id: "t3_post123", title: "Link post u/mod1", selftext: "" },
+        } as unknown as PostSubmit,
+        context
+      );
+
+      expect(reddit.modMail.createModInboxConversation).toHaveBeenCalledWith({
+        subredditId: "t5_sub123",
+        subject: "Moderator Mentioned",
+        bodyMarkdown:
+          "The moderator u/mod1 has been mentioned in a post:\n\n" +
+          "* **Link:** https://www.reddit.com/r/testsub/comments/post123/post_title/\n\n" +
+          "* **User:** u/testuser\n\n" +
+          "* **Title:** Link post u/mod1",
+      });
+    });
+
+    it("sends Modmail for a comment without Title and logs errors on Modmail failure", async () => {
+      const modmailErr = new Error("modmail failed");
+      const { context, reddit } = createMockContext({
+        settings: { modmailContent: true },
+      });
+      reddit.modMail.createModInboxConversation.mockRejectedValue(modmailErr);
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "Comment body mentioning u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(reddit.modMail.createModInboxConversation).toHaveBeenCalledWith({
+        subredditId: "t5_sub123",
+        subject: "Moderator Mentioned",
+        bodyMarkdown:
+          "The moderator u/mod1 has been mentioned in a comment:\n\n" +
+          "* **Link:** https://www.reddit.com/r/testsub/comments/post123/post_title/comm123/\n\n" +
+          "* **User:** u/testuser\n\n" +
+          "* **Body:** \n > Comment body mentioning u/mod1",
+      });
+      expect(console.error).toHaveBeenCalledWith("Error sending modmail about t1_comm123", modmailErr);
+    });
+
+    it("sends Slack webhook notification for post with repeat offender count", async () => {
+      const webhookURL = "https://hooks.slack.com/services/T00/B00/XXX";
+      const post = makeMockPost({ title: "Slack Post", body: "Ping u/mod1 and u/mod2" });
+      const { context } = createMockContext({
+        post,
+        user: { count: 4, objects: [] },
+        settings: { modmailContent: false, webhookURL },
+      });
+
+      await onPostEvent(
+        {
+          author: { name: "testuser" },
+          post: { id: "t3_post123", title: post.title, selftext: post.body },
+        } as unknown as PostSubmit,
+        context
+      );
+
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const [url, init] = vi.mocked(fetch).mock.calls[0];
+      expect(url).toBe(webhookURL);
+      expect(init?.method).toBe("POST");
+
+      const payload = JSON.parse(String(init?.body));
+      expect(payload.blocks[0].text.text).toBe(
+        "The moderators <https://www.reddit.com/user/mod1|u/mod1> and <https://www.reddit.com/user/mod2|u/mod2> have been mentioned in a post"
+      );
+      expect(payload.attachments[0].blocks[0].elements[0].text).toBe(
+        "https://www.reddit.com/r/testsub/comments/post123/post_title/\n" +
+          "*User:* <https://www.reddit.com/user/testuser|u/testuser>\n" +
+          "*Title:* Slack Post\n" +
+          "*Body:* Ping u/mod1 and u/mod2\n\n" +
+          "_u/testuser has mentioned r/testsub moderators 5 times_"
+      );
+    });
+
+    it("sends Slack webhook notification for comment without Title and handles fetch error", async () => {
+      const webhookURL = "https://hooks.slack.com/services/T00/B00/XXX";
+      const fetchErr = new Error("Slack unreachable");
+      vi.mocked(fetch).mockRejectedValueOnce(fetchErr);
+
+      const comment = makeMockComment({ body: "" });
+      const { context } = createMockContext({
+        comment,
+        settings: { modmailContent: false, webhookURL },
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      const [, init] = vi.mocked(fetch).mock.calls[0];
+      const payload = JSON.parse(String(init?.body));
+      expect(payload.blocks[0].text.text).toBe(
+        "The moderator <https://www.reddit.com/user/mod1|u/mod1> has been mentioned in a comment"
+      );
+      expect(payload.attachments[0].blocks[0].elements[0].text).toBe(
+        "https://www.reddit.com/r/testsub/comments/post123/post_title/comm123/\n" +
+          "*User:* <https://www.reddit.com/user/testuser|u/testuser>"
+      );
+      expect(console.error).toHaveBeenCalledWith(
+        "Error sending Slack message about t1_comm123",
+        fetchErr
+      );
+    });
+
+    it("sends Discord webhook notification for post with title, body, and repeat footer", async () => {
+      const webhookURL = "https://discord.com/api/webhooks/12345/token";
+      const post = makeMockPost({ title: "Discord Post", body: "Hello u/mod1 u/mod2 u/mod3" });
+      const { context } = createMockContext({
+        post,
+        user: { count: 1, objects: ["t1_old"] },
+        settings: { modmailContent: false, webhookURL },
+      });
+
+      await onPostEvent(
+        {
+          author: { name: "testuser" },
+          post: { id: "t3_post123", title: post.title, selftext: post.body },
+        } as unknown as PostSubmit,
+        context
+      );
+
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const [url, init] = vi.mocked(fetch).mock.calls[0];
+      expect(url).toBe(webhookURL);
+      expect(init?.method).toBe("POST");
+      expect(init?.headers).toEqual({ "Content-Type": "application/json" });
+
+      const payload = JSON.parse(String(init?.body));
+      expect(payload.username).toBe("Moderator Mentions");
+      expect(payload.content).toBe(
+        "The moderators [u/mod1](https://www.reddit.com/user/mod1), [u/mod2](https://www.reddit.com/user/mod2), and [u/mod3](https://www.reddit.com/user/mod3) have been mentioned in a post"
+      );
+      expect(payload.embeds[0].fields).toEqual([
+        {
+          name: "Link",
+          value: "https://www.reddit.com/r/testsub/comments/post123/post_title/",
+        },
+        {
+          name: "User",
+          value: "[u/testuser](https://www.reddit.com/user/testuser)",
+        },
+        {
+          name: "Title",
+          value: "Discord Post",
+        },
+        {
+          name: "Body",
+          value: "Hello u/mod1 u/mod2 u/mod3",
+        },
+      ]);
+      expect(payload.embeds[0].footer.text).toBe(
+        "u/testuser has mentioned r/testsub moderators 2 times"
+      );
+    });
+
+    it("sends Discord webhook notification for comment on first mention and handles fetch error", async () => {
+      const webhookURL = "https://discord.com/api/webhooks/12345/token";
+      const fetchErr = new Error("Discord unreachable");
+      vi.mocked(fetch).mockRejectedValueOnce(fetchErr);
+
+      const comment = makeMockComment({ body: "" });
+      const { context } = createMockContext({
+        comment,
+        settings: { modmailContent: false, webhookURL },
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      const [, init] = vi.mocked(fetch).mock.calls[0];
+      const payload = JSON.parse(String(init?.body));
+      expect(payload.content).toBe(
+        "The moderator [u/mod1](https://www.reddit.com/user/mod1) has been mentioned in a comment"
+      );
+      expect(payload.embeds[0].fields).toEqual([
+        {
+          name: "Link",
+          value: "https://www.reddit.com/r/testsub/comments/post123/post_title/comm123/",
+        },
+        {
+          name: "User",
+          value: "[u/testuser](https://www.reddit.com/user/testuser)",
+        },
+      ]);
+      expect(payload.embeds[0].footer.text).toBe("\u200b");
+      expect(console.error).toHaveBeenCalledWith(
+        "Error sending Discord message about t1_comm123",
+        fetchErr
+      );
+    });
+  });
+
+  describe("generateLeaderboard", () => {
+    it("generates top 10 leaderboard sorted descending and sends via Modmail", async () => {
+      const { context, redis, reddit, ui } = createMockContext();
+      const users: Record<string, string> = {};
+      for (let i = 1; i <= 12; i++) {
+        users[`user${i}`] = JSON.stringify({ count: i * 2, objects: [] });
+      }
+      redis.hGetAll.mockResolvedValue(users);
+
+      await generateLeaderboard({} as MenuItemOnPressEvent, context);
+
+      expect(reddit.modMail.createModInboxConversation).toHaveBeenCalledWith({
+        subredditId: "t5_sub123",
+        subject: "Moderator Mentions Leaderboard",
+        bodyMarkdown: expect.stringContaining(
+          "###### Most Moderator Mentions in r/testsub\n\n" +
+            "|**Rank**|**Username**|**Count**|\n" +
+            "|--:|:--|:--|\n" +
+            "|1|u/user12|24|\n" +
+            "|2|u/user11|22|\n"
+        ),
+      });
+
+      const sentBody =
+        reddit.modMail.createModInboxConversation.mock.calls[0][0].bodyMarkdown as string;
+      expect(sentBody).toContain("|10|u/user3|6|\n");
+      expect(sentBody).not.toContain("u/user2");
+      expect(sentBody).not.toContain("u/user1|");
+      expect(sentBody).toContain("Tracking 12 users in r/testsub.");
+      expect(sentBody).toContain("Requested by u/requester_mod.");
+
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "success",
+        text: "Check Modmail for the leaderboard!",
+      });
+    });
+
+    it("shows neutral toast when no users are tracked yet", async () => {
+      const { context, redis, ui } = createMockContext();
+      redis.hGetAll.mockResolvedValue({});
+
+      await generateLeaderboard({} as MenuItemOnPressEvent, context);
+
+      expect(console.error).toHaveBeenCalledWith(
+        "Unable to generate leaderboard. No users tracked yet."
+      );
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "No users tracked yet, unable to generate leaderboard!",
+      });
+    });
+
+    it("shows neutral toast and logs error when Modmail fails", async () => {
+      const modmailErr = new Error("Modmail error");
+      const { context, redis, reddit, ui } = createMockContext();
+      redis.hGetAll.mockResolvedValue({
+        alice: JSON.stringify({ count: 5, objects: [] }),
+      });
+      reddit.modMail.createModInboxConversation.mockRejectedValue(modmailErr);
+
+      await generateLeaderboard({} as MenuItemOnPressEvent, context);
+
+      expect(console.error).toHaveBeenCalledWith("Error sending leaderboard modmail", modmailErr);
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "Error generating leaderboard!",
+      });
+    });
+  });
+
+  describe("onAppChanged", () => {
+    it("clears cached moderators and refreshes modlist on AppInstall and AppUpgrade", async () => {
+      const { context, redis, subreddit } = createMockContext({
+        subredditModerators: [{ username: "modA" }, { username: "modB" }],
+      });
+
+      await onAppChanged({} as AppInstall, context);
+
+      expect(redis.del).toHaveBeenCalledWith("mods");
+      expect(subreddit.getModerators).toHaveBeenCalledWith({ pageSize: 500 });
+      expect(redis.set).toHaveBeenCalledWith("mods", "modA,modB,testsub-ModTeam");
+
+      vi.clearAllMocks();
+      await onAppChanged({} as AppUpgrade, context);
+      expect(redis.del).toHaveBeenCalledWith("mods");
+      expect(redis.set).toHaveBeenCalledWith("mods", "modA,modB,testsub-ModTeam");
+    });
+
+    it("throws when fetching modlist fails", async () => {
+      const { context, subreddit } = createMockContext();
+      subreddit.getModerators.mockReturnValue({
+        async *[Symbol.asyncIterator]() {
+          throw new Error("API down");
+        },
+      });
+
+      await expect(onAppChanged({} as AppInstall, context)).rejects.toThrow(
+        "Error fetching modlist for r/testsub: Error: API down"
+      );
+    });
+
+    it("throws when fetched modlist is empty", async () => {
+      const { context } = createMockContext({ subredditModerators: [] });
+
+      await expect(onAppChanged({} as AppInstall, context)).rejects.toThrow(
+        "Fetched modlist for r/testsub is empty, skipping cache update"
+      );
+    });
+  });
+
+  describe("onModAction", () => {
+    it("throws when action is missing", async () => {
+      const { context } = createMockContext();
+
+      await expect(onModAction({} as ModAction, context)).rejects.toThrow(
+        "Missing action in onModAction"
+      );
+    });
+
+    it.each([
+      "acceptmoderatorinvite",
+      "addmoderator",
+      "removemoderator",
+      "reordermoderators",
+    ])("clears and refreshes cached modlist on %s", async (action) => {
+      const { context, redis } = createMockContext({
+        subredditModerators: [{ username: "mod1" }],
+      });
+
+      await onModAction({ action } as ModAction, context);
+
+      expect(redis.del).toHaveBeenCalledWith("mods");
+      expect(redis.set).toHaveBeenCalledWith("mods", "mod1,testsub-ModTeam");
+    });
+
+    it("ignores unrelated mod actions", async () => {
+      const { context, redis } = createMockContext();
+
+      await onModAction({ action: "removelink" } as ModAction, context);
+
+      expect(redis.del).not.toHaveBeenCalled();
+      expect(redis.set).not.toHaveBeenCalled();
+    });
+  });
+});
