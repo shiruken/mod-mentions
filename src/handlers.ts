@@ -1,12 +1,21 @@
 import { Comment, Post } from '@devvit/public-api';
 import type { Context, MenuItemOnPressEvent, TriggerContext } from '@devvit/public-api';
 import type { AppInstall, AppUpgrade, CommentSubmit, CommentUpdate, ModAction, PostSubmit, PostUpdate } from '@devvit/protos';
-import { getValidatedSettings } from './settings.js';
-import { clearModerators, getModerators, getUserData, getUsersCountSorted, storeModerators, storeUserData } from './storage.js';
+import { getValidatedSettings, hasEnabledActionOrNotification } from './settings.js';
+import { getModerators, getUserData, getUsersCountSorted, storeModerators, storeUserData } from './storage.js';
+import { logger } from './logger.js';
+
+const IGNORED_AUTHORS = new Set(["automoderator", "mod-mentions"]);
+const MODLIST_CHANGE_ACTIONS = new Set([
+  "acceptmoderatorinvite",
+  "addmoderator",
+  "removemoderator",
+  "reordermoderators",
+]);
 
 /**
  * Checks post for moderator mentions
- * @param event An PostSubmit or PostUpdate object
+ * @param event A PostSubmit or PostUpdate object
  * @param context A TriggerContext object
  */
 export async function onPostEvent(event: PostSubmit | PostUpdate, context: TriggerContext) {
@@ -15,7 +24,7 @@ export async function onPostEvent(event: PostSubmit | PostUpdate, context: Trigg
     throw new Error('Missing authorName in onPostEvent');
   }
 
-  if (authorName == "AutoModerator") {
+  if (IGNORED_AUTHORS.has(authorName.toLowerCase())) {
     return;
   }
 
@@ -30,7 +39,7 @@ export async function onPostEvent(event: PostSubmit | PostUpdate, context: Trigg
 
 /**
  * Checks comment for moderator mentions
- * @param event An CommentSubmit or CommentUpdate object
+ * @param event A CommentSubmit or CommentUpdate object
  * @param context A TriggerContext object
  */
 export async function onCommentEvent(event: CommentSubmit | CommentUpdate, context: TriggerContext) {
@@ -39,7 +48,7 @@ export async function onCommentEvent(event: CommentSubmit | CommentUpdate, conte
     throw new Error('Missing authorName in onCommentEvent');
   }
 
-  if (authorName === "AutoModerator") {
+  if (IGNORED_AUTHORS.has(authorName.toLowerCase())) {
     return;
   }
 
@@ -55,28 +64,22 @@ export async function onCommentEvent(event: CommentSubmit | CommentUpdate, conte
  * Checks content for moderator mentions and performs actions and 
  * sends notifications according to the installation's app settings
  * @param id Reddit post or comment ID (with 't1_' or 't3_' prefix)
+ * @param authorName Author username of the post or comment
+ * @param text Combined text to inspect for mentions
  * @param context A TriggerContext object
  */
 async function checkModMention(id: string, authorName: string, text: string, context: TriggerContext) {
-  // Skip content already tracked in user's recent history
-  // Avoids repeated triggers caused by editing
-  const user = await getUserData(authorName, context);
-  if (user.objects.includes(id)) {
-    console.log(`${id} by u/${authorName} already tracked. Skipping.`);
+  const settings = await getValidatedSettings(context);
+  if (!hasEnabledActionOrNotification(settings)) {
+    logger.mention.warn('No actions or notifications are enabled in app configuration; skipping');
     return;
   }
 
-  const settings = await getValidatedSettings(context); // App installation settings
-
-  // Get cached modlist
+  // Get cached modlist (refreshing directly if empty or expired)
   let moderators = await getModerators(context);
   if (!moderators) {
-    console.log('Cached modlist is empty, attempting to refresh');
-    await refreshModerators(context);
-    moderators = await getModerators(context);
-    if (!moderators) {
-      throw new Error('Modlist refresh failed');
-    }
+    logger.modlist.info('Cached modlist is empty or expired, refreshing...');
+    moderators = await refreshModerators(context);
   }
 
   // Parse excluded mods
@@ -94,187 +97,198 @@ async function checkModMention(id: string, authorName: string, text: string, con
   });
 
   if (!modWatchList.length) {
-    throw new Error(`All moderators are excluded: ${excludedModsList.join(', ')}`);
+    logger.mention.debug(`All moderators are excluded for ${id}: ${excludedModsList.join(', ')}`);
+    return;
   }
 
   // Check if subreddit moderators are mentioned
   // - Identifies all mentioned moderators
   // - Requires exact username match (e.g. u/spez does not match u/spez_bot)
   const mentionedMods = modWatchList.filter(moderator => {
-    const search = (settings.requirePrefix ? "" : "?") + moderator;
+    const search = (settings.requirePrefix ? "" : "?") + escapeRegExp(moderator);
     const regex = new RegExp(`(^|[^a-zA-Z0-9_\\/])(\\/?u\\/)${search}($|[^a-zA-Z0-9_\\/])`, 'i');
     return regex.test(text);
   });
 
-  // Execute actions and send notifications
-  if (mentionedMods.length != 0) {
+  if (mentionedMods.length === 0) {
+    return;
+  }
 
-    let object: Post | Comment;
-    let type: string;
-    if (id.includes("t3_")) {
-      object = await context.reddit.getPostById(id);
-      type = "post";
-    } else {
-      object = await context.reddit.getCommentById(id);
-      type = "comment";
+  // Skip content already tracked in user's recent history
+  // Avoids repeated triggers caused by editing
+  const user = await getUserData(authorName, context);
+  if (user.objects.includes(id)) {
+    logger.mention.debug(`${id} by u/${authorName} already tracked; skipping`);
+    return;
+  }
+
+  let object: Post | Comment;
+  let type: string;
+  if (id.includes("t3_")) {
+    object = await context.reddit.getPostById(id);
+    type = "post";
+  } else {
+    object = await context.reddit.getCommentById(id);
+    type = "comment";
+  }
+
+  const formattedMods = formatMods(mentionedMods, "reddit");
+  const is_plural = mentionedMods.length > 1;
+
+  logger.mention.info(`${object.id} by u/${object.authorName} mentions ${formattedMods}`);
+
+  // Track object and update user in Redis
+  user.count += 1;
+  user.objects.push(object.id);
+  await storeUserData(object.authorName, user, context);
+  if (user.count > 1) {
+    logger.mention.info(
+      `u/${object.authorName} has mentioned r/${object.subredditName} ` +
+      `moderators ${user.count.toLocaleString()} times`
+    );
+  }
+
+  // Report Content
+  if (settings.reportContent) {
+    await context.reddit
+      .report(object, { reason: `Mentions moderator${is_plural ? "s" : ""} ${formattedMods}` })
+      .then(() => logger.action.info(`Reported ${object.id}`))
+      .catch((e) => logger.action.error(`Error reporting ${object.id}`, e));
+  }
+
+  // Lock Content
+  if (settings.lockContent) {
+    await object
+      .lock()
+      .then(() => logger.action.info(`Locked ${object.id}`))
+      .catch((e) => logger.action.error(`Error locking ${object.id}`, e));
+  }
+
+  // Remove Content
+  if (settings.removeContent) {
+    await object
+      .remove()
+      .then(() => logger.action.info(`Removed ${object.id}`))
+      .catch((e) => logger.action.error(`Error removing ${object.id}`, e));
+  }
+
+  // Send Modmail
+  if (settings.modmailContent) {
+    const body = `The moderator${is_plural ? "s" : ""} ${formattedMods} ` +
+                 `${is_plural ? "have" : "has"} been mentioned in a ${type}:\n\n` +
+                 `* **Link:** https://www.reddit.com${object.permalink}\n\n` +
+                 `* **User:** u/${object.authorName}` +
+                 (('title' in object) ? `\n\n* **Title:** ${object.title}` : "") +
+                 ((object.body) ? `\n\n* **Body:** ${quoteText(object.body)}` : "") +
+                 ((user.count > 1) ? `\n\n^(u/${object.authorName} has mentioned r/${object.subredditName} ` + 
+                                     `moderators ${user.count.toLocaleString()} times)` : "");
+    await context.reddit.modMail.createModInboxConversation({
+      subredditId: object.subredditId,
+      subject: `Moderator${is_plural ? "s" : ""} Mentioned`,
+      bodyMarkdown: body,
+    })
+    .then(() => logger.notify.info(`Sent modmail about ${object.id}`))
+    .catch((e) => logger.notify.error(`Error sending modmail about ${object.id}`, e));
+  }
+
+  // Send to Slack
+  if (settings.webhookURL && settings.webhookURL.startsWith("https://hooks.slack.com/")) {
+    const slackPayload = {
+      blocks: [
+        {
+          type: "section",
+          text: {
+            type: "mrkdwn",
+            text: `The moderator${is_plural ? "s" : ""} ${formatMods(mentionedMods, "slack")} ` +
+                  `${is_plural ? "have" : "has"} been mentioned in a ${type}`
+          }
+        }
+      ],
+      attachments: [
+        {
+          color: "#FF4500", // OrangeRed
+          blocks: [
+            {
+              type: "context",
+              elements: [
+                {
+                  type: "mrkdwn",
+                  text: `https://www.reddit.com${object.permalink}\n` +
+                        `*User:* <https://www.reddit.com/user/${object.authorName}|u/${object.authorName}>` +
+                        (('title' in object) ? `\n*Title:* ${object.title}` : "") +
+                        ((object.body) ? `\n*Body:* ${object.body}` : "") +
+                        ((user.count > 1) ? `\n\n_u/${object.authorName} has mentioned r/${object.subredditName} ` +
+                                            `moderators ${user.count.toLocaleString()} times_` : "")
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    };
+    await fetch(settings.webhookURL, {
+      method: 'POST',
+      body: JSON.stringify(slackPayload),
+    })
+      .then(() => logger.notify.info(`Sent Slack message about ${object.id}`))
+      .catch((e) => logger.notify.error(`Error sending Slack message about ${object.id}`, e));
+  }
+
+  // Send to Discord
+  if (settings.webhookURL && settings.webhookURL.startsWith("https://discord.com/api/webhooks/")) {
+    const discordPayload = {
+      username: "Moderator Mentions",
+      avatar_url: "https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/icon.png",
+      content: `The moderator${is_plural ? "s" : ""} ${formatMods(mentionedMods, "discord")} ` +
+               `${is_plural ? "have" : "has"} been mentioned in a ${type}`,
+      embeds: [
+        {
+          color: 16711680, // #FF0000
+          fields: [
+            {
+              name: "Link",
+              value: `https://www.reddit.com${object.permalink}`
+            },
+            {
+              name: "User",
+              value: `[u/${object.authorName}](https://www.reddit.com/user/${object.authorName})`
+            }
+          ],
+          footer: {
+            text: '\u200b'
+          }
+        }
+      ]
+    };
+
+    if ('title' in object) {
+      discordPayload.embeds[0].fields.push({
+        name: "Title",
+        value: object.title
+      });
     }
 
-    const formattedMods = formatMods(mentionedMods, "reddit");
-    const is_plural = mentionedMods.length > 1;
+    if (object.body) {
+      discordPayload.embeds[0].fields.push({
+        name: "Body",
+        value: object.body
+      });
+    }
 
-    console.log(`${object.id} mentions ${formattedMods}`);
-
-    // Track object and update user in Redis
-    user.count += 1;
-    user.objects.push(object.id);
-    await storeUserData(object.authorName, user, context);
     if (user.count > 1) {
-      console.log(`u/${object.authorName} has mentioned r/${object.subredditName} ` +
-                  `moderators ${user.count.toLocaleString()} times`);
+      discordPayload.embeds[0].footer.text = `u/${object.authorName} has mentioned r/${object.subredditName} ` +
+                                             `moderators ${user.count.toLocaleString()} times`;
     }
 
-    // Report Content
-    if (settings.reportContent) {
-      await context.reddit
-        .report(object, { reason: `Mentions moderator${is_plural ? "s" : ""} ${formattedMods}` })
-        .then(() => console.log(`Reported ${object.id}`))
-        .catch((e) => console.error(`Error reporting ${object.id}`, e));
-    }
-    
-    // Lock Content
-    if (settings.lockContent) {
-      await object
-        .lock()
-        .then(() => console.log(`Locked ${object.id}`))
-        .catch((e) => console.error(`Error locking ${object.id}`, e));
-    }
-
-    // Remove Content
-    if (settings.removeContent) {
-      await object
-        .remove()
-        .then(() => console.log(`Removed ${object.id}`))
-        .catch((e) => console.error(`Error removing ${object.id}`, e));
-    }
-
-    // Send Modmail
-    if (settings.modmailContent) {
-      const body = `The moderator${is_plural ? "s" : ""} ${formattedMods} ` +
-                   `${is_plural ? "have" : "has"} been mentioned in a ${type}:\n\n` +
-                   `* **Link:** https://www.reddit.com${object.permalink}\n\n` +
-                   `* **User:** u/${object.authorName}` +
-                   (('title' in object) ? `\n\n* **Title:** ${object.title}` : "") +
-                   ((object.body) ? `\n\n* **Body:** ${quoteText(object.body)}` : "") +
-                   ((user.count > 1) ? `\n\n^(u/${object.authorName} has mentioned r/${object.subredditName} ` + 
-                                       `moderators ${user.count.toLocaleString()} times)` : "");
-      await context.reddit.modMail.createModInboxConversation({
-        subredditId: object.subredditId,
-        subject: `Moderator${is_plural ? "s" : ""} Mentioned`,
-        bodyMarkdown: body,
-      })
-      .then(() => console.log(`Sent modmail about ${object.id}`))
-      .catch((e) => console.error(`Error sending modmail about ${object.id}`, e));
-    }
-
-    // Send to Slack
-    if (settings.webhookURL && settings.webhookURL.startsWith("https://hooks.slack.com/")) {
-      const slackPayload = {
-        blocks: [
-          {
-            type: "section",
-            text: {
-              type: "mrkdwn",
-              text: `The moderator${is_plural ? "s" : ""} ${formatMods(mentionedMods, "slack")} ` +
-                    `${is_plural ? "have" : "has"} been mentioned in a ${type}`
-            }
-          }
-        ],
-        attachments: [
-          {
-            color: "#FF4500", // OrangeRed
-            blocks: [
-              {
-                type: "context",
-                elements: [
-                  {
-                    type: "mrkdwn",
-                    text: `https://www.reddit.com${object.permalink}\n` +
-                          `*User:* <https://www.reddit.com/user/${object.authorName}|u/${object.authorName}>` +
-                          (('title' in object) ? `\n*Title:* ${object.title}` : "") +
-                          ((object.body) ? `\n*Body:* ${object.body}` : "") +
-                          ((user.count > 1) ? `\n\n_u/${object.authorName} has mentioned r/${object.subredditName} ` +
-                                              `moderators ${user.count.toLocaleString()} times_` : "")
-                  }
-                ]
-              }
-            ]
-          }
-        ]
-      };
-      await fetch(settings.webhookURL, {
-        method: 'POST',
-        body: JSON.stringify(slackPayload),
-      })
-        .then(() => console.log(`Sent Slack message about ${object.id}`))
-        .catch((e) => console.error(`Error sending Slack message about ${object.id}`, e));
-    }
-
-    // Send to Discord
-    if (settings.webhookURL && settings.webhookURL.startsWith("https://discord.com/api/webhooks/")) {
-      const discordPayload = {
-        username: "Moderator Mentions",
-        avatar_url: "https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/icon.png",
-        content: `The moderator${is_plural ? "s" : ""} ${formatMods(mentionedMods, "discord")} ` +
-                 `${is_plural ? "have" : "has"} been mentioned in a ${type}`,
-        embeds: [
-          {
-            color: 16711680, // #FF0000
-            fields: [
-              {
-                name: "Link",
-                value: `https://www.reddit.com${object.permalink}`
-              },
-              {
-                name: "User",
-                value: `[u/${object.authorName}](https://www.reddit.com/user/${object.authorName})`
-              }
-            ],
-            footer: {
-              text: '\u200b'
-            }
-          }
-        ]
-      };
-
-      if ('title' in object) {
-        discordPayload.embeds[0].fields.push({
-          name: "Title",
-          value: object.title
-        });
-      }
-
-      if (object.body) {
-        discordPayload.embeds[0].fields.push({
-          name: "Body",
-          value: object.body
-        });
-      }
-
-      if (user.count > 1) {
-        discordPayload.embeds[0].footer.text = `u/${object.authorName} has mentioned r/${object.subredditName} ` +
-                                               `moderators ${user.count.toLocaleString()} times`;
-      }
-
-      await fetch(settings.webhookURL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(discordPayload),
-      })
-        .then(() => console.log(`Sent Discord message about ${object.id}`))
-        .catch((e) => console.error(`Error sending Discord message about ${object.id}`, e));
-    }
+    await fetch(settings.webhookURL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(discordPayload),
+    })
+      .then(() => logger.notify.info(`Sent Discord message about ${object.id}`))
+      .catch((e) => logger.notify.error(`Error sending Discord message about ${object.id}`, e));
   }
 }
 
@@ -286,15 +300,16 @@ async function checkModMention(id: string, authorName: string, text: string, con
  */
 export async function generateLeaderboard(_event: MenuItemOnPressEvent, context: Context) {
   const currentUser = await context.reddit.getCurrentUsername();
-  console.log(`u/${currentUser} requested the leaderboard`);
+  logger.app.info(`u/${currentUser} requested the leaderboard`);
 
   const leaderboard = await getUsersCountSorted(context);
   if (!leaderboard.length) {
-    console.error('Unable to generate leaderboard. No users tracked yet.');
+    logger.app.warn('Unable to generate leaderboard. No users tracked yet.');
     context.ui.showToast({
-      appearance: "neutral", // No error appearance yet
+      appearance: "neutral",
       text: "No users tracked yet, unable to generate leaderboard!",
     });
+    return;
   }
 
   // Generate Top 10 table
@@ -319,16 +334,16 @@ export async function generateLeaderboard(_event: MenuItemOnPressEvent, context:
       bodyMarkdown: body,
     })
     .then(() => {
-      console.log('Sent modmail with leaderboard');
+      logger.notify.info('Sent modmail with leaderboard');
       context.ui.showToast({
         appearance: 'success',
         text: 'Check Modmail for the leaderboard!',
-      });    
+      });
     })
     .catch((e) => {
-      console.error("Error sending leaderboard modmail", e);
+      logger.notify.error("Error sending leaderboard modmail", e);
       context.ui.showToast({
-        appearance: 'neutral', // No error appearance yet
+        appearance: 'neutral',
         text: 'Error generating leaderboard!',
       });
     });
@@ -336,13 +351,16 @@ export async function generateLeaderboard(_event: MenuItemOnPressEvent, context:
 
 /**
  * Cache modlist during app install or upgrade
- * @param event An AppInstall or AppUpgrade object
+ * @param _event An AppInstall or AppUpgrade object
  * @param context A TriggerContext object
  */
 export async function onAppChanged(_event: AppInstall | AppUpgrade, context: TriggerContext) {
-  await clearModerators(context)
-    .then(() => console.log("Cleared cached modlist on app change"));
-  await refreshModerators(context);
+  try {
+    await refreshModerators(context);
+    logger.app.info("Refreshed cached modlist on app change");
+  } catch (e) {
+    logger.app.error("Error refreshing cached modlist on app change", e);
+  }
 }
 
 /**
@@ -355,33 +373,51 @@ export async function onModAction(event: ModAction, context: TriggerContext) {
   if (!action) {
     throw new Error(`Missing action in onModAction`);
   }
-  const actions = ['acceptmoderatorinvite', 'addmoderator', 'removemoderator', 'reordermoderators'];
-  if (actions.includes(action)) {
-    await clearModerators(context)
-      .then(() => console.log(`Cleared cached modlist on ${action}`));
-    await refreshModerators(context);
+  if (MODLIST_CHANGE_ACTIONS.has(action)) {
+    try {
+      await refreshModerators(context);
+      logger.modlist.info(`Refreshed cached modlist on ${action}`);
+    } catch (e) {
+      logger.modlist.error(`Error refreshing cached modlist on ${action}`, e);
+    }
   }
 }
 
 /**
- * Refresh cached subreddit modlist
+ * Refresh cached subreddit modlist.
+ * Overwrites Redis only after a successful fetch so failed refreshes preserve the previous cache.
  * @param context A TriggerContext object
+ * @returns A Promise resolving to the refreshed array of moderator usernames
  */
-async function refreshModerators(context: TriggerContext) {
+async function refreshModerators(context: TriggerContext): Promise<string[]> {
+  const startTime = Date.now();
   const subreddit = await context.reddit.getCurrentSubreddit();
   const moderators: string[] = [];
   try {
-    for await(const moderator of subreddit.getModerators({ pageSize: 500 })) {
+    for await (const moderator of subreddit.getModerators({ pageSize: 500 })) {
       moderators.push(moderator.username);
     }
   } catch (err) {
-    throw new Error(`Error fetching modlist for r/${subreddit.name}: ${err}`);
+    const elapsedMs = Date.now() - startTime;
+    throw new Error(
+      `Error fetching modlist for r/${subreddit.name} after ${elapsedMs}ms (${moderators.length} fetched): ${err}`
+    );
   }
   if (!moderators.length) {
     throw new Error(`Fetched modlist for r/${subreddit.name} is empty, skipping cache update`);
   }
   moderators.push(`${subreddit.name}-ModTeam`); // Include subreddit team account
   await storeModerators(moderators, context);
+  return moderators;
+}
+
+/**
+ * Escape special regular expression characters in a string
+ * @param text Input string
+ * @returns Escaped string safe for use in RegExp
+ */
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**

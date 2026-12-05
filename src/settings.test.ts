@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { configSettings, getValidatedSettings } from "./settings.js";
+import { configSettings, getValidatedSettings, hasEnabledActionOrNotification } from "./settings.js";
 import type { Devvit, SettingsFormField, TriggerContext } from "@devvit/public-api";
 
 type NamedFormField = Extract<SettingsFormField, { name: string }>;
@@ -102,7 +102,7 @@ describe("settings", () => {
     });
   });
 
-  describe("getValidatedSettings", () => {
+  describe("hasEnabledActionOrNotification", () => {
     const baseSettings = {
       requirePrefix: true,
       excludedMods: "",
@@ -113,74 +113,44 @@ describe("settings", () => {
       webhookURL: "",
     };
 
-    it("returns settings when reportContent is enabled", async () => {
+    it("returns true when any action or notification is enabled", () => {
+      expect(hasEnabledActionOrNotification({ ...baseSettings, reportContent: true })).toBe(true);
+      expect(hasEnabledActionOrNotification({ ...baseSettings, lockContent: true })).toBe(true);
+      expect(hasEnabledActionOrNotification({ ...baseSettings, removeContent: true })).toBe(true);
+      expect(hasEnabledActionOrNotification({ ...baseSettings, modmailContent: true })).toBe(true);
+      expect(
+        hasEnabledActionOrNotification({
+          ...baseSettings,
+          webhookURL: "https://discord.com/api/webhooks/123/abc",
+        })
+      ).toBe(true);
+    });
+
+    it("returns false when no actions or notifications are enabled", () => {
+      expect(hasEnabledActionOrNotification(baseSettings)).toBe(false);
+      expect(hasEnabledActionOrNotification({ ...baseSettings, webhookURL: "   " })).toBe(false);
+    });
+  });
+
+  describe("getValidatedSettings", () => {
+    it("loads and returns all settings from context", async () => {
+      const stored = {
+        requirePrefix: true,
+        excludedMods: "",
+        reportContent: false,
+        lockContent: false,
+        removeContent: false,
+        modmailContent: true,
+        webhookURL: "",
+      };
       const mockContext = {
         settings: {
-          getAll: vi.fn().mockResolvedValue({ ...baseSettings, reportContent: true }),
+          getAll: vi.fn().mockResolvedValue(stored),
         },
       } as unknown as TriggerContext;
 
       const result = await getValidatedSettings(mockContext);
-      expect(result.reportContent).toBe(true);
-    });
-
-    it("returns settings when lockContent is enabled", async () => {
-      const mockContext = {
-        settings: {
-          getAll: vi.fn().mockResolvedValue({ ...baseSettings, lockContent: true }),
-        },
-      } as unknown as TriggerContext;
-
-      const result = await getValidatedSettings(mockContext);
-      expect(result.lockContent).toBe(true);
-    });
-
-    it("returns settings when removeContent is enabled", async () => {
-      const mockContext = {
-        settings: {
-          getAll: vi.fn().mockResolvedValue({ ...baseSettings, removeContent: true }),
-        },
-      } as unknown as TriggerContext;
-
-      const result = await getValidatedSettings(mockContext);
-      expect(result.removeContent).toBe(true);
-    });
-
-    it("returns settings when modmailContent is enabled", async () => {
-      const mockContext = {
-        settings: {
-          getAll: vi.fn().mockResolvedValue({ ...baseSettings, modmailContent: true }),
-        },
-      } as unknown as TriggerContext;
-
-      const result = await getValidatedSettings(mockContext);
-      expect(result.modmailContent).toBe(true);
-    });
-
-    it("returns settings when webhookURL is configured", async () => {
-      const mockContext = {
-        settings: {
-          getAll: vi.fn().mockResolvedValue({
-            ...baseSettings,
-            webhookURL: "https://discord.com/api/webhooks/123/abc",
-          }),
-        },
-      } as unknown as TriggerContext;
-
-      const result = await getValidatedSettings(mockContext);
-      expect(result.webhookURL).toBe("https://discord.com/api/webhooks/123/abc");
-    });
-
-    it("throws when no actions or notifications are enabled", async () => {
-      const mockContext = {
-        settings: {
-          getAll: vi.fn().mockResolvedValue(baseSettings),
-        },
-      } as unknown as TriggerContext;
-
-      await expect(getValidatedSettings(mockContext)).rejects.toThrow(
-        "No actions or notifications are enabled in app configuration"
-      );
+      expect(result).toEqual(stored);
     });
   });
 });

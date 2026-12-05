@@ -127,7 +127,9 @@ function createMockContext(options: MockContextOptions = {}) {
 describe("handlers", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(console, "debug").mockImplementation(() => {});
     vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("ok", { status: 200 })));
   });
@@ -149,17 +151,20 @@ describe("handlers", () => {
       );
     });
 
-    it("ignores posts by AutoModerator", async () => {
+    it("ignores posts by AutoModerator and mod-mentions case-insensitively", async () => {
       const { context, redis } = createMockContext();
 
-      await onPostEvent(
-        {
-          author: { name: "AutoModerator" },
-          post: { id: "t3_auto", title: "u/mod1", selftext: "" },
-        } as unknown as PostSubmit,
-        context
-      );
+      for (const name of ["AutoModerator", "automoderator", "mod-mentions", "Mod-Mentions"]) {
+        await onPostEvent(
+          {
+            author: { name },
+            post: { id: "t3_auto", title: "u/mod1", selftext: "" },
+          } as unknown as PostSubmit,
+          context
+        );
+      }
 
+      expect(redis.get).not.toHaveBeenCalled();
       expect(redis.hGet).not.toHaveBeenCalled();
     });
 
@@ -204,17 +209,20 @@ describe("handlers", () => {
       );
     });
 
-    it("ignores comments by AutoModerator", async () => {
+    it("ignores comments by AutoModerator and mod-mentions case-insensitively", async () => {
       const { context, redis } = createMockContext();
 
-      await onCommentEvent(
-        {
-          author: { name: "AutoModerator" },
-          comment: { id: "t1_auto", body: "u/mod1" },
-        } as unknown as CommentSubmit,
-        context
-      );
+      for (const name of ["AutoModerator", "AUTOMODERATOR", "mod-mentions"]) {
+        await onCommentEvent(
+          {
+            author: { name },
+            comment: { id: "t1_auto", body: "u/mod1" },
+          } as unknown as CommentSubmit,
+          context
+        );
+      }
 
+      expect(redis.get).not.toHaveBeenCalled();
       expect(redis.hGet).not.toHaveBeenCalled();
     });
 
@@ -242,6 +250,48 @@ describe("handlers", () => {
   });
 
   describe("mention detection and filtering", () => {
+    it("skips early with a warning when no actions or notifications are enabled", async () => {
+      const { context, redis, reddit } = createMockContext({
+        settings: {
+          reportContent: false,
+          lockContent: false,
+          removeContent: false,
+          modmailContent: false,
+          webhookURL: "",
+        },
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "Hello u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(redis.get).not.toHaveBeenCalled();
+      expect(redis.hGet).not.toHaveBeenCalled();
+      expect(reddit.getCommentById).not.toHaveBeenCalled();
+      expect(console.warn).toHaveBeenCalledWith(
+        "[mention] No actions or notifications are enabled in app configuration; skipping"
+      );
+    });
+
+    it("does not read user history from Redis when no moderators are mentioned", async () => {
+      const { context, redis, reddit } = createMockContext();
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_nomention", body: "Just a normal comment" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(redis.hGet).not.toHaveBeenCalled();
+      expect(reddit.getCommentById).not.toHaveBeenCalled();
+    });
+
     it("skips content already tracked in user history", async () => {
       const { context, reddit } = createMockContext({
         user: { count: 1, objects: ["t1_comm123"] },
@@ -256,19 +306,17 @@ describe("handlers", () => {
       );
 
       expect(reddit.getCommentById).not.toHaveBeenCalled();
-      expect(console.log).toHaveBeenCalledWith(
-        "t1_comm123 by u/testuser already tracked. Skipping."
+      expect(console.debug).toHaveBeenCalledWith(
+        "[debug] [mention] t1_comm123 by u/testuser already tracked; skipping"
       );
     });
 
-    it("refreshes cached modlist when cache is empty", async () => {
+    it("refreshes cached modlist when cache is empty and reuses refreshed list directly", async () => {
       const { context, redis, reddit, subreddit } = createMockContext({
         mods: undefined,
         subredditModerators: [{ username: "mod1" }],
       });
-      redis.get
-        .mockResolvedValueOnce(undefined)
-        .mockResolvedValueOnce("mod1,testsub-ModTeam");
+      redis.get.mockResolvedValueOnce(undefined);
 
       await onCommentEvent(
         {
@@ -282,15 +330,21 @@ describe("handlers", () => {
       expect(redis.set).toHaveBeenCalledWith("mods", "mod1,testsub-ModTeam", {
         expiration: expect.any(Date),
       });
+      // Reuses the refreshed array directly without a second Redis get
+      expect(redis.get).toHaveBeenCalledTimes(1);
       expect(reddit.getCommentById).toHaveBeenCalledWith("t1_comm123");
     });
 
-    it("throws when modlist cache remains empty after refresh", async () => {
-      const { context, redis } = createMockContext({
+    it("throws when modlist refresh fails during cache miss", async () => {
+      const { context, redis, subreddit } = createMockContext({
         mods: undefined,
-        subredditModerators: [{ username: "mod1" }],
       });
       redis.get.mockResolvedValue(undefined);
+      subreddit.getModerators.mockReturnValue({
+        async *[Symbol.asyncIterator]() {
+          throw new Error("API down");
+        },
+      });
 
       await expect(
         onCommentEvent(
@@ -300,7 +354,7 @@ describe("handlers", () => {
           } as unknown as CommentSubmit,
           context
         )
-      ).rejects.toThrow("Modlist refresh failed");
+      ).rejects.toThrow(/Error fetching modlist for r\/testsub after \d+ms \(0 fetched\): Error: API down/);
     });
 
     it("excludes configured mods, AutoModerator, mod-mentions, and self-mentions", async () => {
@@ -324,21 +378,24 @@ describe("handlers", () => {
       expect(reddit.getCommentById).not.toHaveBeenCalled();
     });
 
-    it("throws when all moderators are excluded", async () => {
-      const { context } = createMockContext({
+    it("skips cleanly when all moderators are excluded", async () => {
+      const { context, reddit } = createMockContext({
         mods: "mod1,AutoModerator,mod-mentions",
         settings: { excludedMods: "u/mod1" },
       });
 
-      await expect(
-        onCommentEvent(
-          {
-            author: { name: "testuser" },
-            comment: { id: "t1_comm123", body: "Hello u/mod1" },
-          } as unknown as CommentSubmit,
-          context
-        )
-      ).rejects.toThrow("All moderators are excluded: mod1, mod-mentions, automoderator, testuser");
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "Hello u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(reddit.getCommentById).not.toHaveBeenCalled();
+      expect(console.debug).toHaveBeenCalledWith(
+        "[debug] [mention] All moderators are excluded for t1_comm123: mod1, mod-mentions, automoderator, testuser"
+      );
     });
 
     it("enforces u/ prefix and exact boundaries when requirePrefix is true", async () => {
@@ -493,9 +550,9 @@ describe("handlers", () => {
         context
       );
 
-      expect(console.error).toHaveBeenCalledWith("Error reporting t1_comm123", reportErr);
-      expect(console.error).toHaveBeenCalledWith("Error locking t1_comm123", lockErr);
-      expect(console.error).toHaveBeenCalledWith("Error removing t1_comm123", removeErr);
+      expect(console.error).toHaveBeenCalledWith("[action] Error reporting t1_comm123", reportErr);
+      expect(console.error).toHaveBeenCalledWith("[action] Error locking t1_comm123", lockErr);
+      expect(console.error).toHaveBeenCalledWith("[action] Error removing t1_comm123", removeErr);
     });
   });
 
@@ -588,7 +645,10 @@ describe("handlers", () => {
           "* **User:** u/testuser\n\n" +
           "* **Body:** \n > Comment body mentioning u/mod1",
       });
-      expect(console.error).toHaveBeenCalledWith("Error sending modmail about t1_comm123", modmailErr);
+      expect(console.error).toHaveBeenCalledWith(
+        "[notify] Error sending modmail about t1_comm123",
+        modmailErr
+      );
     });
 
     it("sends Slack webhook notification for post with repeat offender count", async () => {
@@ -655,7 +715,7 @@ describe("handlers", () => {
           "*User:* <https://www.reddit.com/user/testuser|u/testuser>"
       );
       expect(console.error).toHaveBeenCalledWith(
-        "Error sending Slack message about t1_comm123",
+        "[notify] Error sending Slack message about t1_comm123",
         fetchErr
       );
     });
@@ -750,7 +810,7 @@ describe("handlers", () => {
       ]);
       expect(payload.embeds[0].footer.text).toBe("\u200b");
       expect(console.error).toHaveBeenCalledWith(
-        "Error sending Discord message about t1_comm123",
+        "[notify] Error sending Discord message about t1_comm123",
         fetchErr
       );
     });
@@ -793,19 +853,20 @@ describe("handlers", () => {
       });
     });
 
-    it("shows neutral toast when no users are tracked yet", async () => {
-      const { context, redis, ui } = createMockContext();
+    it("shows neutral toast and returns without sending Modmail when no users are tracked yet", async () => {
+      const { context, redis, reddit, ui } = createMockContext();
       redis.hGetAll.mockResolvedValue({});
 
       await generateLeaderboard({} as MenuItemOnPressEvent, context);
 
-      expect(console.error).toHaveBeenCalledWith(
-        "Unable to generate leaderboard. No users tracked yet."
+      expect(console.warn).toHaveBeenCalledWith(
+        "[app] Unable to generate leaderboard. No users tracked yet."
       );
       expect(ui.showToast).toHaveBeenCalledWith({
         appearance: "neutral",
         text: "No users tracked yet, unable to generate leaderboard!",
       });
+      expect(reddit.modMail.createModInboxConversation).not.toHaveBeenCalled();
     });
 
     it("shows neutral toast and logs error when Modmail fails", async () => {
@@ -818,7 +879,10 @@ describe("handlers", () => {
 
       await generateLeaderboard({} as MenuItemOnPressEvent, context);
 
-      expect(console.error).toHaveBeenCalledWith("Error sending leaderboard modmail", modmailErr);
+      expect(console.error).toHaveBeenCalledWith(
+        "[notify] Error sending leaderboard modmail",
+        modmailErr
+      );
       expect(ui.showToast).toHaveBeenCalledWith({
         appearance: "neutral",
         text: "Error generating leaderboard!",
@@ -827,14 +891,14 @@ describe("handlers", () => {
   });
 
   describe("onAppChanged", () => {
-    it("clears cached moderators and refreshes modlist on AppInstall and AppUpgrade", async () => {
+    it("refreshes modlist without clearing existing cache on AppInstall and AppUpgrade", async () => {
       const { context, redis, subreddit } = createMockContext({
         subredditModerators: [{ username: "modA" }, { username: "modB" }],
       });
 
       await onAppChanged({} as AppInstall, context);
 
-      expect(redis.del).toHaveBeenCalledWith("mods");
+      expect(redis.del).not.toHaveBeenCalled();
       expect(subreddit.getModerators).toHaveBeenCalledWith({ pageSize: 500 });
       expect(redis.set).toHaveBeenCalledWith("mods", "modA,modB,testsub-ModTeam", {
         expiration: expect.any(Date),
@@ -842,30 +906,45 @@ describe("handlers", () => {
 
       vi.clearAllMocks();
       await onAppChanged({} as AppUpgrade, context);
-      expect(redis.del).toHaveBeenCalledWith("mods");
+      expect(redis.del).not.toHaveBeenCalled();
       expect(redis.set).toHaveBeenCalledWith("mods", "modA,modB,testsub-ModTeam", {
         expiration: expect.any(Date),
       });
     });
 
-    it("throws when fetching modlist fails", async () => {
-      const { context, subreddit } = createMockContext();
+    it("logs error and preserves existing cache when fetching modlist fails", async () => {
+      const { context, redis, subreddit } = createMockContext();
       subreddit.getModerators.mockReturnValue({
         async *[Symbol.asyncIterator]() {
           throw new Error("API down");
         },
       });
 
-      await expect(onAppChanged({} as AppInstall, context)).rejects.toThrow(
-        "Error fetching modlist for r/testsub: Error: API down"
+      await onAppChanged({} as AppInstall, context);
+
+      expect(redis.del).not.toHaveBeenCalled();
+      expect(redis.set).not.toHaveBeenCalled();
+      expect(console.error).toHaveBeenCalledWith(
+        "[app] Error refreshing cached modlist on app change",
+        expect.objectContaining({
+          message: expect.stringMatching(
+            /Error fetching modlist for r\/testsub after \d+ms \(0 fetched\): Error: API down/
+          ),
+        })
       );
     });
 
-    it("throws when fetched modlist is empty", async () => {
-      const { context } = createMockContext({ subredditModerators: [] });
+    it("logs error and skips cache update when fetched modlist is empty", async () => {
+      const { context, redis } = createMockContext({ subredditModerators: [] });
 
-      await expect(onAppChanged({} as AppInstall, context)).rejects.toThrow(
-        "Fetched modlist for r/testsub is empty, skipping cache update"
+      await onAppChanged({} as AppInstall, context);
+
+      expect(redis.set).not.toHaveBeenCalled();
+      expect(console.error).toHaveBeenCalledWith(
+        "[app] Error refreshing cached modlist on app change",
+        expect.objectContaining({
+          message: "Fetched modlist for r/testsub is empty, skipping cache update",
+        })
       );
     });
   });
@@ -884,17 +963,30 @@ describe("handlers", () => {
       "addmoderator",
       "removemoderator",
       "reordermoderators",
-    ])("clears and refreshes cached modlist on %s", async (action) => {
+    ])("refreshes cached modlist without clearing first on %s", async (action) => {
       const { context, redis } = createMockContext({
         subredditModerators: [{ username: "mod1" }],
       });
 
       await onModAction({ action } as ModAction, context);
 
-      expect(redis.del).toHaveBeenCalledWith("mods");
+      expect(redis.del).not.toHaveBeenCalled();
       expect(redis.set).toHaveBeenCalledWith("mods", "mod1,testsub-ModTeam", {
         expiration: expect.any(Date),
       });
+    });
+
+    it("logs error without throwing if modlist refresh fails during ModAction", async () => {
+      const { context, redis } = createMockContext({ subredditModerators: [] });
+
+      await onModAction({ action: "addmoderator" } as ModAction, context);
+
+      expect(redis.del).not.toHaveBeenCalled();
+      expect(redis.set).not.toHaveBeenCalled();
+      expect(console.error).toHaveBeenCalledWith(
+        "[modlist] Error refreshing cached modlist on addmoderator",
+        expect.any(Error)
+      );
     });
 
     it("ignores unrelated mod actions", async () => {

@@ -83,18 +83,24 @@ function validateWebhookURL(event: SettingsFormFieldValidatorEvent<string>): voi
 }
 
 /**
- * Load, validate, and return current app configuration settings 
+ * Returns true if at least one action or notification is enabled in app settings
+ * @param settings App installation settings
+ */
+export function hasEnabledActionOrNotification(settings: Settings): boolean {
+  return Boolean(
+    settings.reportContent ||
+      settings.lockContent ||
+      settings.removeContent ||
+      settings.modmailContent ||
+      settings.webhookURL?.trim()
+  );
+}
+
+/**
+ * Load and return current app configuration settings
  * @param context A TriggerContext object
  * @returns A Promise that resolves to a {@link Settings} object
  */
 export async function getValidatedSettings(context: TriggerContext): Promise<Settings> {
-  const settings = await context.settings.getAll() as Settings;
-
-  if (!settings.reportContent && !settings.lockContent && !settings.removeContent && 
-      !settings.modmailContent && !settings.webhookURL)
-  {
-    throw new Error('No actions or notifications are enabled in app configuration');
-  }
-
-  return settings;
+  return (await context.settings.getAll()) as Settings;
 }

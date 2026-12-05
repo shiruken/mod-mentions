@@ -120,11 +120,3 @@ export async function storeModerators(moderators: string[], context: TriggerCont
     )
     .catch((e) => logger.modlist.error("Error writing moderators to Redis", e));
 }
-
-/**
- * Clear cached modlist from Redis
- * @param context A TriggerContext object
- */
-export async function clearModerators(context: TriggerContext): Promise<void> {
-  await context.redis.del("mods");
-}

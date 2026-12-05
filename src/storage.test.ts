@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  clearModerators,
   getModerators,
   getUserData,
   getUsersCountSorted,
@@ -270,18 +269,6 @@ describe("storage", () => {
       await storeModerators(["mod1"], mockContext);
 
       expect(errorSpy).toHaveBeenCalledWith("[modlist] Error writing moderators to Redis", error);
-    });
-  });
-
-  describe("clearModerators", () => {
-    it("deletes mods key from Redis", async () => {
-      const del = vi.fn().mockResolvedValue(1);
-      const mockContext = {
-        redis: { del },
-      } as unknown as TriggerContext;
-
-      await clearModerators(mockContext);
-      expect(del).toHaveBeenCalledWith("mods");
     });
   });
 });
