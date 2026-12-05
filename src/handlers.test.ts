@@ -683,6 +683,9 @@ describe("handlers", () => {
 
       const payload = JSON.parse(String(init?.body));
       expect(payload.username).toBe("Moderator Mentions");
+      expect(payload.avatar_url).toBe(
+        "https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/icon.png"
+      );
       expect(payload.content).toBe(
         "The moderators [u/mod1](https://www.reddit.com/user/mod1), [u/mod2](https://www.reddit.com/user/mod2), and [u/mod3](https://www.reddit.com/user/mod3) have been mentioned in a post"
       );

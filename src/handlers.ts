@@ -223,7 +223,7 @@ async function checkModMention(id: string, authorName: string, text: string, con
     if (settings.webhookURL && settings.webhookURL.startsWith("https://discord.com/api/webhooks/")) {
       const discordPayload = {
         username: "Moderator Mentions",
-        avatar_url: "https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/avatar.jpg",
+        avatar_url: "https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/icon.png",
         content: `The moderator${is_plural ? "s" : ""} ${formatMods(mentionedMods, "discord")} ` +
                  `${is_plural ? "have" : "has"} been mentioned in a ${type}`,
         embeds: [

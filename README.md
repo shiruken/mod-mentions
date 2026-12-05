@@ -79,5 +79,3 @@ This action appears under the moderator menu for the subreddit. It generates a l
 * [Source Code](https://github.com/shiruken/mod-mentions)
 * [Terms and Conditions](https://github.com/shiruken/mod-mentions/blob/main/TERMS.md)
 * [Privacy Policy](https://github.com/shiruken/mod-mentions/blob/main/PRIVACY.md)
-
-*Note: The [avatar](https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/avatar.jpg) used in this project was generated using Image Creator from Microsoft Designer.*
