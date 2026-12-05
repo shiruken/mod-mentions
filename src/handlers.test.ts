@@ -16,7 +16,7 @@ import type {
   PostSubmit,
   PostUpdate,
 } from "@devvit/protos";
-import type { Settings, User } from "./types.js";
+import type { Settings } from "./types.js";
 
 const DEFAULT_SETTINGS: Settings = {
   requirePrefix: true,
@@ -74,7 +74,8 @@ function makeMockComment(overrides: Record<string, unknown> = {}) {
 interface MockContextOptions {
   settings?: Partial<Settings>;
   mods?: string | undefined;
-  user?: User | undefined;
+  alreadySeen?: boolean;
+  mentionCount?: number;
   post?: ReturnType<typeof makeMockPost>;
   comment?: ReturnType<typeof makeMockComment>;
   subredditModerators?: Array<{ username: string }>;
@@ -85,14 +86,26 @@ function createMockContext(options: MockContextOptions = {}) {
   const post = options.post ?? makeMockPost();
   const comment = options.comment ?? makeMockComment();
   const modList = options.subredditModerators ?? [{ username: "mod1" }, { username: "mod2" }];
+  const modsValue = "mods" in options ? options.mods : "mod1,mod2,mod3,testsub-ModTeam";
 
   const redis = {
-    hGet: vi.fn().mockResolvedValue(options.user ? JSON.stringify(options.user) : undefined),
-    hSet: vi.fn().mockResolvedValue(1),
-    hGetAll: vi.fn().mockResolvedValue({}),
-    get: vi.fn().mockResolvedValue("mods" in options ? options.mods : "mod1,mod2,mod3,testsub-ModTeam"),
-    set: vi.fn().mockResolvedValue("OK"),
+    get: vi.fn().mockImplementation((key: string) => {
+      if (key === "leaderboard_migrated") return Promise.resolve("1");
+      if (key === "mods") return Promise.resolve(modsValue);
+      return Promise.resolve(undefined);
+    }),
+    set: vi.fn().mockImplementation((key: string) => {
+      if (key.startsWith("seen:") && options.alreadySeen) {
+        return Promise.resolve("");
+      }
+      return Promise.resolve("OK");
+    }),
     del: vi.fn().mockResolvedValue(1),
+    zIncrBy: vi.fn().mockResolvedValue(options.mentionCount ?? 1),
+    zRange: vi.fn().mockResolvedValue([]),
+    zCard: vi.fn().mockResolvedValue(0),
+    zAdd: vi.fn().mockResolvedValue(1),
+    hScan: vi.fn().mockResolvedValue({ cursor: 0, fieldValues: [] }),
   };
 
   const subreddit = {
@@ -170,7 +183,7 @@ describe("handlers", () => {
       }
 
       expect(redis.get).not.toHaveBeenCalled();
-      expect(redis.hGet).not.toHaveBeenCalled();
+      expect(redis.set).not.toHaveBeenCalled();
     });
 
     it("throws when post is missing", async () => {
@@ -228,7 +241,7 @@ describe("handlers", () => {
       }
 
       expect(redis.get).not.toHaveBeenCalled();
-      expect(redis.hGet).not.toHaveBeenCalled();
+      expect(redis.set).not.toHaveBeenCalled();
     });
 
     it("throws when comment is missing", async () => {
@@ -275,14 +288,14 @@ describe("handlers", () => {
       );
 
       expect(redis.get).not.toHaveBeenCalled();
-      expect(redis.hGet).not.toHaveBeenCalled();
+      expect(redis.set).not.toHaveBeenCalled();
       expect(reddit.getCommentById).not.toHaveBeenCalled();
       expect(console.warn).toHaveBeenCalledWith(
         "[mention] No actions or notifications are enabled in app configuration; skipping"
       );
     });
 
-    it("does not read user history from Redis when no moderators are mentioned", async () => {
+    it("does not touch dedup or leaderboard keys when no moderators are mentioned", async () => {
       const { context, redis, reddit } = createMockContext();
 
       await onCommentEvent(
@@ -293,13 +306,14 @@ describe("handlers", () => {
         context
       );
 
-      expect(redis.hGet).not.toHaveBeenCalled();
+      expect(redis.set).not.toHaveBeenCalled();
+      expect(redis.zIncrBy).not.toHaveBeenCalled();
       expect(reddit.getCommentById).not.toHaveBeenCalled();
     });
 
-    it("skips content already tracked in user history", async () => {
-      const { context, reddit } = createMockContext({
-        user: { count: 1, objects: ["t1_comm123"] },
+    it("skips content already marked seen in Redis", async () => {
+      const { context, redis, reddit } = createMockContext({
+        alreadySeen: true,
       });
 
       await onCommentEvent(
@@ -310,7 +324,12 @@ describe("handlers", () => {
         context
       );
 
+      expect(redis.set).toHaveBeenCalledWith("seen:t1_comm123", "1", {
+        nx: true,
+        expiration: expect.any(Date),
+      });
       expect(reddit.getCommentById).not.toHaveBeenCalled();
+      expect(redis.zIncrBy).not.toHaveBeenCalled();
       expect(console.debug).toHaveBeenCalledWith(
         "[debug] [mention] t1_comm123 by u/testuser already tracked; skipping"
       );
@@ -321,7 +340,6 @@ describe("handlers", () => {
         mods: undefined,
         subredditModerators: [{ username: "mod1" }],
       });
-      redis.get.mockResolvedValueOnce(undefined);
 
       await onCommentEvent(
         {
@@ -335,16 +353,15 @@ describe("handlers", () => {
       expect(redis.set).toHaveBeenCalledWith("mods", "mod1,testsub-ModTeam", {
         expiration: expect.any(Date),
       });
-      // Reuses the refreshed array directly without a second Redis get
-      expect(redis.get).toHaveBeenCalledTimes(1);
+      // Reuses the refreshed array directly without a second Redis get for "mods"
+      expect(redis.get.mock.calls.filter(([k]) => k === "mods")).toHaveLength(1);
       expect(reddit.getCommentById).toHaveBeenCalledWith("t1_comm123");
     });
 
     it("throws when modlist refresh fails during cache miss", async () => {
-      const { context, redis, subreddit } = createMockContext({
+      const { context, subreddit } = createMockContext({
         mods: undefined,
       });
-      redis.get.mockResolvedValue(undefined);
       subreddit.getModerators.mockReturnValue({
         async *[Symbol.asyncIterator]() {
           throw new Error("API down");
@@ -681,7 +698,7 @@ describe("handlers", () => {
       });
       const { context, reddit, redis } = createMockContext({
         post,
-        user: { count: 2, objects: ["t1_prev1", "t1_prev2"] },
+        mentionCount: 3,
         settings: { modmailContent: true, modmailNotification: true },
       });
 
@@ -693,12 +710,11 @@ describe("handlers", () => {
         context
       );
 
-      expect(redis.hSet).toHaveBeenCalledWith("users", {
-        testuser: JSON.stringify({
-          count: 3,
-          objects: ["t1_prev1", "t1_prev2", "t3_post123"],
-        }),
+      expect(redis.set).toHaveBeenCalledWith("seen:t3_post123", "1", {
+        nx: true,
+        expiration: expect.any(Date),
       });
+      expect(redis.zIncrBy).toHaveBeenCalledWith("leaderboard", "testuser", 1);
       expect(reddit.modMail.createModInboxConversation).toHaveBeenCalledWith({
         subredditId: "t5_sub123",
         subject: "[Notification] Moderators Mentioned",
@@ -825,7 +841,7 @@ describe("handlers", () => {
       const post = makeMockPost({ title: "Slack Post", body: "Ping u/mod1 and u/mod2" });
       const { context } = createMockContext({
         post,
-        user: { count: 4, objects: [] },
+        mentionCount: 5,
         settings: { modmailContent: false, webhookURL: `${slackURL1}, ${slackURL2}, ${slackURL1}` },
       });
 
@@ -900,7 +916,7 @@ describe("handlers", () => {
       const post = makeMockPost({ title: "Discord Post", body: "Hello u/mod1 u/mod2 u/mod3" });
       const { context } = createMockContext({
         post,
-        user: { count: 1, objects: ["t1_old"] },
+        mentionCount: 2,
         settings: { modmailContent: false, webhookURL: `${discordURL1}, ${discordURL2}` },
       });
 
@@ -1023,14 +1039,20 @@ describe("handlers", () => {
   describe("generateLeaderboard", () => {
     it("generates top 10 leaderboard sorted descending and sends via Modmail", async () => {
       const { context, redis, reddit, ui } = createMockContext();
-      const users: Record<string, string> = {};
-      for (let i = 1; i <= 12; i++) {
-        users[`user${i}`] = JSON.stringify({ count: i * 2, objects: [] });
-      }
-      redis.hGetAll.mockResolvedValue(users);
+      const topTen = Array.from({ length: 10 }, (_, i) => ({
+        member: `user${12 - i}`,
+        score: (12 - i) * 2,
+      }));
+      redis.zRange.mockResolvedValue(topTen);
+      redis.zCard.mockResolvedValue(12);
 
       await generateLeaderboard({} as MenuItemOnPressEvent, context);
 
+      expect(redis.zRange).toHaveBeenCalledWith("leaderboard", 0, 9, {
+        by: "rank",
+        reverse: true,
+      });
+      expect(redis.zCard).toHaveBeenCalledWith("leaderboard");
       expect(reddit.modMail.createModInboxConversation).toHaveBeenCalledWith({
         subredditId: "t5_sub123",
         subject: "Moderator Mentions Leaderboard",
@@ -1062,9 +1084,8 @@ describe("handlers", () => {
 
     it("uses singular 'user' when exactly one user is tracked", async () => {
       const { context, redis, reddit } = createMockContext();
-      redis.hGetAll.mockResolvedValue({
-        alice: JSON.stringify({ count: 1, objects: ["t1_1"] }),
-      });
+      redis.zRange.mockResolvedValue([{ member: "alice", score: 1 }]);
+      redis.zCard.mockResolvedValue(1);
 
       await generateLeaderboard({} as MenuItemOnPressEvent, context);
 
@@ -1084,7 +1105,8 @@ describe("handlers", () => {
 
     it("shows neutral toast and returns without sending Modmail when no users are tracked yet", async () => {
       const { context, redis, reddit, ui } = createMockContext();
-      redis.hGetAll.mockResolvedValue({});
+      redis.zRange.mockResolvedValue([]);
+      redis.zCard.mockResolvedValue(0);
 
       await generateLeaderboard({} as MenuItemOnPressEvent, context);
 
@@ -1101,9 +1123,8 @@ describe("handlers", () => {
     it("shows neutral toast and logs error when Modmail fails", async () => {
       const modmailErr = new Error("Modmail error");
       const { context, redis, reddit, ui } = createMockContext();
-      redis.hGetAll.mockResolvedValue({
-        alice: JSON.stringify({ count: 5, objects: [] }),
-      });
+      redis.zRange.mockResolvedValue([{ member: "alice", score: 5 }]);
+      redis.zCard.mockResolvedValue(1);
       reddit.modMail.createModInboxConversation.mockRejectedValue(modmailErr);
 
       await generateLeaderboard({} as MenuItemOnPressEvent, context);

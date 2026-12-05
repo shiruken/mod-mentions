@@ -10,7 +10,8 @@ Moderator Mentions stores its data in Reddit's per-subreddit Devvit Redis store.
 
 | Data | Purpose | Retention |
 |---|---|---|
-| **Moderator mention counts and recent content IDs per user** (username, total mention count, and up to 50 most recent post or comment IDs) | Avoid duplicate actions or notifications when content is edited, display repeat mention counts in notifications, and generate the Top 10 leaderboard via Modmail | Recent content IDs are pruned to the 50 most recent items per user; usernames and mention counts are kept until the app is uninstalled |
+| **Moderator mention counts per user** (username and total all-time mention count) | Display repeat mention counts in notifications and generate the Top 10 leaderboard via Modmail | Kept until the app is uninstalled |
+| **Tracked content IDs** (post or comment IDs that triggered a mention, without content text) | Prevent duplicate actions or notifications when content is edited or triggers fire concurrently | 365 days |
 | **Moderator list cache** (subreddit moderator usernames and `<subreddit>-ModTeam`) | Match mentions against the current subreddit moderator list without fetching it on every post or comment | 24 hours |
 
 Moderator Mentions does not store post or comment text in Redis.
@@ -32,7 +33,7 @@ Depending on the destination, the [Slack Privacy Policy](https://slack.com/trust
 
 ## Data Deletion
 
-* Cached moderator lists expire automatically after 24 hours, and recent tracked content IDs per user are automatically pruned to the 50 most recent items.
+* Cached moderator lists expire automatically after 24 hours, and tracked content IDs expire automatically after 365 days.
 * Uninstalling Moderator Mentions from a subreddit stops all collection and lets Reddit clear the installation's Redis data.
 * Moderator Mentions cannot modify or delete messages once they have been delivered to an external Slack or Discord channel.
 * To request deletion of your Reddit account or content, contact Reddit directly under the [Reddit Privacy Policy](https://www.reddit.com/policies/privacy-policy).

@@ -1,86 +1,196 @@
 import type { Context, TriggerContext } from "@devvit/public-api";
-import type { User } from "./types.js";
+import type { LeaderboardResult } from "./types.js";
 import { logger } from "./logger.js";
 
 /** Time-to-live (in seconds) for cached moderator list to self-heal missed webhooks (24 hours) */
 export const MODERATOR_CACHE_TTL_SECONDS = 60 * 60 * 24;
 
+/** Time-to-live (in seconds) for per-content deduplication keys (365 days) */
+export const SEEN_CONTENT_TTL_SECONDS = 60 * 60 * 24 * 365;
+
+const LEADERBOARD_KEY = "leaderboard";
+const LEGACY_USERS_KEY = "users";
+const MIGRATION_KEY = "leaderboard_migrated";
+const MIGRATION_LOCK_KEY = "leaderboard_migrating";
+const MIGRATION_LOCK_TTL_SECONDS = 60;
+const MIGRATION_SCAN_COUNT = 100;
+const SEEN_KEY_PREFIX = "seen:";
+
+type LegacyUserRecord = {
+  count?: unknown;
+  objects?: unknown;
+};
+
 /**
- * Read {@link User} object for `username` from Redis hash.
- * Creates a new User if `username` does not already exist or cannot be read.
- * @param username A Reddit username
+ * Atomically claim a post or comment ID as seen so edits and concurrent triggers do not re-fire.
+ * @param id Reddit post (`t3_`) or comment (`t1_`) fullname
  * @param context A TriggerContext object
- * @returns A Promise that resolves to a {@link User} object
+ * @returns `true` if this is the first time seeing `id` (or on Redis error, failing open), `false` if already seen
  */
-export async function getUserData(username: string, context: TriggerContext): Promise<User> {
-  let value: string | undefined;
+export async function markContentSeen(id: string, context: TriggerContext): Promise<boolean> {
+  const key = `${SEEN_KEY_PREFIX}${id}`;
   try {
-    value = await context.redis.hGet("users", username);
+    const written = await context.redis.set(key, "1", {
+      nx: true,
+      expiration: new Date(Date.now() + SEEN_CONTENT_TTL_SECONDS * 1000),
+    });
+    return Boolean(written);
   } catch (e) {
-    logger.storage.error(`Error reading u/${username} from Redis`, e);
-    return { count: 0, objects: [] };
+    logger.storage.error(`Error marking ${id} as seen in Redis`, e);
+    return true;
   }
+}
 
-  if (!value) {
-    return { count: 0, objects: [] };
-  }
-
+/**
+ * Atomically increment a user's all-time moderator mention count in the leaderboard sorted set.
+ * @param username Reddit username
+ * @param context A TriggerContext object
+ * @returns New all-time mention count for `username` (falls back to `1` on Redis error)
+ */
+export async function incrementUserMentionCount(
+  username: string,
+  context: TriggerContext
+): Promise<number> {
   try {
-    const parsed = JSON.parse(value) as Partial<User>;
+    return await context.redis.zIncrBy(LEADERBOARD_KEY, username, 1);
+  } catch (e) {
+    logger.storage.error(`Error incrementing mention count for u/${username} in Redis`, e);
+    return 1;
+  }
+}
+
+/**
+ * Fetch the top users and total tracked user count from the leaderboard sorted set.
+ * @param context A Context object
+ * @param limit Maximum number of top users to return (default 10)
+ * @returns Top users sorted descending by count and total tracked user count
+ */
+export async function getLeaderboard(
+  context: Context,
+  limit = 10
+): Promise<LeaderboardResult> {
+  try {
+    const [entries, totalUsers] = await Promise.all([
+      context.redis.zRange(LEADERBOARD_KEY, 0, limit - 1, {
+        by: "rank",
+        reverse: true,
+      }),
+      context.redis.zCard(LEADERBOARD_KEY),
+    ]);
     return {
-      count: typeof parsed.count === "number" ? parsed.count : 0,
-      objects: Array.isArray(parsed.objects) ? parsed.objects : [],
+      topUsers: entries.map(({ member, score }) => [member, score]),
+      totalUsers,
     };
   } catch (e) {
-    logger.storage.error(`Error parsing Redis data for u/${username}`, e);
-    return { count: 0, objects: [] };
+    logger.storage.error("Error reading leaderboard from Redis", e);
+    return { topUsers: [], totalUsers: 0 };
   }
 }
 
 /**
- * Write {@link User} object for `username` in Redis hash.
- * Automatically prunes `user.objects` to 50 most recent Reddit object ids.
- * @param username A Reddit username associated with `user`
- * @param user A {@link User} object
- * @param context A TriggerContext object
+ * One-time idempotent migration from the legacy `"users"` hash to the `"leaderboard"` sorted set
+ * and `"seen:<id>"` deduplication keys. Safe to call on `AppUpgrade`, before mentions, and before
+ * leaderboard generation; becomes a single O(1) Redis check once completed.
+ * @param context A Context or TriggerContext object
  */
-export async function storeUserData(username: string, user: User, context: TriggerContext): Promise<void> {
-  while (user.objects.length > 50) {
-    const object = user.objects.shift();
-    logger.storage.debug(`Dropped ${object} from u/${username} in Redis`);
-  }
-  await context.redis
-    .hSet("users", { [username]: JSON.stringify(user) })
-    .catch((e) => logger.storage.error(`Error writing u/${username} to Redis`, e));
-}
-
-/**
- * Get array of all usernames and associated counts from Redis hash sorted by count descending
- * @param context A Context object
- * @returns A promise that resolves to an array of `[username, count]` tuples
- */
-export async function getUsersCountSorted(context: Context): Promise<[string, number][]> {
-  let users: Record<string, string>;
+export async function ensureLegacyUsersMigrated(context: Context | TriggerContext): Promise<void> {
   try {
-    users = await context.redis.hGetAll("users");
+    const migrated = await context.redis.get(MIGRATION_KEY);
+    if (migrated) {
+      return;
+    }
   } catch (e) {
-    logger.storage.error("Error reading users from Redis", e);
-    return [];
+    logger.storage.error("Error checking legacy user migration status in Redis", e);
+    return;
   }
 
-  const counts: [string, number][] = [];
-  for (const username in users) {
-    try {
-      const user = JSON.parse(String(users[username])) as Partial<User>;
-      if (typeof user.count === "number") {
-        counts.push([username, user.count]);
-      }
-    } catch (e) {
-      logger.storage.error(`Error parsing Redis data for u/${username}`, e);
-    }
+  let lockAcquired: string | undefined;
+  try {
+    lockAcquired = await context.redis.set(MIGRATION_LOCK_KEY, "1", {
+      nx: true,
+      expiration: new Date(Date.now() + MIGRATION_LOCK_TTL_SECONDS * 1000),
+    });
+  } catch (e) {
+    logger.storage.error("Error acquiring legacy user migration lock in Redis", e);
+    return;
   }
-  counts.sort((a, b) => b[1] - a[1]);
-  return counts;
+
+  if (!lockAcquired) {
+    logger.storage.debug("Legacy user migration already in progress; skipping");
+    return;
+  }
+
+  try {
+    let cursor = 0;
+    let migratedUsers = 0;
+    let migratedObjects = 0;
+    const seenExpiration = new Date(Date.now() + SEEN_CONTENT_TTL_SECONDS * 1000);
+
+    do {
+      const scanResult = await context.redis.hScan(
+        LEGACY_USERS_KEY,
+        cursor,
+        undefined,
+        MIGRATION_SCAN_COUNT
+      );
+      cursor = scanResult.cursor;
+
+      const members: { member: string; score: number }[] = [];
+      const seenIds: string[] = [];
+
+      for (const { field: username, value } of scanResult.fieldValues) {
+        try {
+          const parsed = JSON.parse(value) as LegacyUserRecord;
+          if (typeof parsed.count === "number" && parsed.count > 0) {
+            members.push({ member: username, score: parsed.count });
+          }
+          if (Array.isArray(parsed.objects)) {
+            for (const objId of parsed.objects) {
+              if (typeof objId === "string" && objId.length > 0) {
+                seenIds.push(objId);
+              }
+            }
+          }
+        } catch (e) {
+          logger.storage.error(`Error parsing legacy Redis data for u/${username} during migration`, e);
+        }
+      }
+
+      if (members.length > 0) {
+        await context.redis.zAdd(LEADERBOARD_KEY, ...members);
+        migratedUsers += members.length;
+      }
+
+      if (seenIds.length > 0) {
+        await Promise.all(
+          seenIds.map((objId) =>
+            context.redis.set(`${SEEN_KEY_PREFIX}${objId}`, "1", {
+              nx: true,
+              expiration: seenExpiration,
+            })
+          )
+        );
+        migratedObjects += seenIds.length;
+      }
+    } while (cursor !== 0);
+
+    await context.redis.set(MIGRATION_KEY, "1");
+    await context.redis.del(LEGACY_USERS_KEY);
+
+    if (migratedUsers > 0 || migratedObjects > 0) {
+      logger.storage.info(
+        `Migrated ${migratedUsers} legacy users and ${migratedObjects} tracked content IDs to sorted set`
+      );
+    } else {
+      logger.storage.debug("No legacy users found to migrate");
+    }
+  } catch (e) {
+    logger.storage.error("Error migrating legacy users to leaderboard sorted set", e);
+  } finally {
+    await context.redis
+      .del(MIGRATION_LOCK_KEY)
+      .catch((e) => logger.storage.error("Error releasing legacy user migration lock", e));
+  }
 }
 
 /**

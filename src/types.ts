@@ -23,11 +23,11 @@ export type Settings = {
 };
 
 /**
- * Structure for user data stored in Redis
+ * Result returned when querying the subreddit leaderboard
  */
-export type User = {
-  /** Total number of mod mentions by user (all time) */
-  count: number;
-  /** List of recent Reddit object ids from user that mentioned mods */
-  objects: string[];
+export type LeaderboardResult = {
+  /** Top users as `[username, count]` tuples sorted by count descending */
+  topUsers: [string, number][];
+  /** Total number of tracked users in the subreddit */
+  totalUsers: number;
 };
