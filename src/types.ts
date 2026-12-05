@@ -3,19 +3,21 @@
  */
 export type Settings = {
   /** Ignore mentions of these moderators */
-  excludedMods: string,
+  excludedMods: string;
   /** Mentions must contain the u/ prefix */
-  requirePrefix: boolean,
+  requirePrefix: boolean;
   /** Enable content reporting */
-  reportContent: boolean,
+  reportContent: boolean;
   /** Enable content locking */
-  lockContent: boolean,
+  lockContent: boolean;
   /** Enable content removal */
-  removeContent: boolean,
+  removeContent: boolean;
   /** Enable modmail notifications */
-  modmailContent: boolean,
-  /** Slack or Discord webhook URL */
-  webhookURL: string,
+  modmailContent: boolean;
+  /** Route Modmail notifications into the Modmail Notifications folder */
+  modmailNotification: boolean;
+  /** Comma-separated Slack or Discord webhook URL(s) */
+  webhookURL: string;
 };
 
 /**
@@ -23,7 +25,7 @@ export type Settings = {
  */
 export type User = {
   /** Total number of mod mentions by user (all time) */
-  count: number,
+  count: number;
   /** List of recent Reddit object ids from user that mentioned mods */
-  objects: string[],
+  objects: string[];
 };

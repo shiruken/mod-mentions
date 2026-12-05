@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { configSettings, getValidatedSettings, hasEnabledActionOrNotification } from "./settings.js";
+import {
+  configSettings,
+  getValidatedSettings,
+  hasEnabledActionOrNotification,
+  parseWebhookURLs,
+} from "./settings.js";
 import type { Devvit, SettingsFormField, TriggerContext } from "@devvit/public-api";
 
 type NamedFormField = Extract<SettingsFormField, { name: string }>;
@@ -16,12 +21,13 @@ function findNamedField(name: string): NamedFormField | undefined {
 
 describe("settings", () => {
   it("defines the expected configuration fields and defaults", () => {
-    expect(configSettings).toHaveLength(4);
+    expect(configSettings).toHaveLength(5);
     expect(configSettings.map((field) => field.label)).toEqual([
       "Require u/ prefix",
       "Excluded Moderators",
       "Actions",
-      "Notifications",
+      "Modmail",
+      "Slack or Discord",
     ]);
 
     const requirePrefix = findNamedField("requirePrefix");
@@ -54,10 +60,34 @@ describe("settings", () => {
     expect(modmailContent?.type).toBe("boolean");
     expect(modmailContent?.defaultValue).toBe(true);
 
+    const modmailNotification = findNamedField("modmailNotification");
+    expect(modmailNotification).toBeDefined();
+    expect(modmailNotification?.type).toBe("boolean");
+    expect(modmailNotification?.defaultValue).toBe(false);
+
     const webhookURL = findNamedField("webhookURL");
     expect(webhookURL).toBeDefined();
     expect(webhookURL?.type).toBe("string");
     expect(webhookURL?.defaultValue).toBe("");
+  });
+
+  describe("parseWebhookURLs", () => {
+    it("returns empty array for empty, whitespace, or undefined input", () => {
+      expect(parseWebhookURLs(undefined)).toEqual([]);
+      expect(parseWebhookURLs("")).toEqual([]);
+      expect(parseWebhookURLs("   ,  , ")).toEqual([]);
+    });
+
+    it("splits, trims, ignores empty entries, and deduplicates URLs", () => {
+      expect(
+        parseWebhookURLs(
+          " https://hooks.slack.com/services/A/B/C , https://discord.com/api/webhooks/1/2, , https://hooks.slack.com/services/A/B/C "
+        )
+      ).toEqual([
+        "https://hooks.slack.com/services/A/B/C",
+        "https://discord.com/api/webhooks/1/2",
+      ]);
+    });
   });
 
   describe("validateWebhookURL", () => {
@@ -89,16 +119,33 @@ describe("settings", () => {
       ).toBeUndefined();
     });
 
-    it("rejects invalid webhook URLs", () => {
+    it("accepts multiple comma-separated valid Slack and Discord webhook URLs", () => {
+      expect(
+        validator?.(
+          {
+            value:
+              "https://hooks.slack.com/services/T00/B00/XXX, https://discord.com/api/webhooks/123/abc",
+          } as never,
+          dummyContext
+        )
+      ).toBeUndefined();
+    });
+
+    it("rejects invalid webhook URLs including mixed valid and invalid lists", () => {
       expect(validator?.({ value: "https://example.com/webhook" } as never, dummyContext)).toBe(
-        "Must be valid Slack or Discord webhook URL"
+        "Must be valid Slack or Discord webhook URL(s)"
       );
       expect(
         validator?.({ value: "http://hooks.slack.com/services/T00/B00/XXX" } as never, dummyContext)
-      ).toBe("Must be valid Slack or Discord webhook URL");
+      ).toBe("Must be valid Slack or Discord webhook URL(s)");
       expect(
-        validator?.({ value: "https://discord.com/webhooks/123/abc" } as never, dummyContext)
-      ).toBe("Must be valid Slack or Discord webhook URL");
+        validator?.(
+          {
+            value: "https://hooks.slack.com/services/T00/B00/XXX, https://example.com/bad",
+          } as never,
+          dummyContext
+        )
+      ).toBe("Must be valid Slack or Discord webhook URL(s)");
     });
   });
 
@@ -110,6 +157,7 @@ describe("settings", () => {
       lockContent: false,
       removeContent: false,
       modmailContent: false,
+      modmailNotification: false,
       webhookURL: "",
     };
 
@@ -128,7 +176,7 @@ describe("settings", () => {
 
     it("returns false when no actions or notifications are enabled", () => {
       expect(hasEnabledActionOrNotification(baseSettings)).toBe(false);
-      expect(hasEnabledActionOrNotification({ ...baseSettings, webhookURL: "   " })).toBe(false);
+      expect(hasEnabledActionOrNotification({ ...baseSettings, webhookURL: " ,  " })).toBe(false);
     });
   });
 
@@ -141,6 +189,7 @@ describe("settings", () => {
         lockContent: false,
         removeContent: false,
         modmailContent: true,
+        modmailNotification: false,
         webhookURL: "",
       };
       const mockContext = {
