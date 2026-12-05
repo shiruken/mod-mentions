@@ -279,7 +279,9 @@ describe("handlers", () => {
       );
 
       expect(subreddit.getModerators).toHaveBeenCalledWith({ pageSize: 500 });
-      expect(redis.set).toHaveBeenCalledWith("mods", "mod1,testsub-ModTeam");
+      expect(redis.set).toHaveBeenCalledWith("mods", "mod1,testsub-ModTeam", {
+        expiration: expect.any(Date),
+      });
       expect(reddit.getCommentById).toHaveBeenCalledWith("t1_comm123");
     });
 
@@ -834,12 +836,16 @@ describe("handlers", () => {
 
       expect(redis.del).toHaveBeenCalledWith("mods");
       expect(subreddit.getModerators).toHaveBeenCalledWith({ pageSize: 500 });
-      expect(redis.set).toHaveBeenCalledWith("mods", "modA,modB,testsub-ModTeam");
+      expect(redis.set).toHaveBeenCalledWith("mods", "modA,modB,testsub-ModTeam", {
+        expiration: expect.any(Date),
+      });
 
       vi.clearAllMocks();
       await onAppChanged({} as AppUpgrade, context);
       expect(redis.del).toHaveBeenCalledWith("mods");
-      expect(redis.set).toHaveBeenCalledWith("mods", "modA,modB,testsub-ModTeam");
+      expect(redis.set).toHaveBeenCalledWith("mods", "modA,modB,testsub-ModTeam", {
+        expiration: expect.any(Date),
+      });
     });
 
     it("throws when fetching modlist fails", async () => {
@@ -886,7 +892,9 @@ describe("handlers", () => {
       await onModAction({ action } as ModAction, context);
 
       expect(redis.del).toHaveBeenCalledWith("mods");
-      expect(redis.set).toHaveBeenCalledWith("mods", "mod1,testsub-ModTeam");
+      expect(redis.set).toHaveBeenCalledWith("mods", "mod1,testsub-ModTeam", {
+        expiration: expect.any(Date),
+      });
     });
 
     it("ignores unrelated mod actions", async () => {
