@@ -194,6 +194,34 @@ describe("handlers", () => {
       ).rejects.toThrow("Missing post in onPostEvent");
     });
 
+    it("ignores deleted posts", async () => {
+      const { context, redis } = createMockContext();
+
+      await onPostEvent(
+        {
+          author: { name: "testuser" },
+          post: { id: "t3_del", title: "u/mod1", selftext: "", deleted: true },
+        } as unknown as PostUpdate,
+        context
+      );
+
+      expect(redis.get).not.toHaveBeenCalled();
+    });
+
+    it("handles missing post title or selftext gracefully", async () => {
+      const { context, reddit } = createMockContext();
+
+      await onPostEvent(
+        {
+          author: { name: "testuser" },
+          post: { id: "t3_post123", title: undefined, selftext: undefined },
+        } as unknown as PostSubmit,
+        context
+      );
+
+      expect(reddit.getPostById).not.toHaveBeenCalled();
+    });
+
     it("detects mentions in post title and selftext for PostSubmit and PostUpdate", async () => {
       const { context, reddit } = createMockContext();
 
@@ -252,6 +280,28 @@ describe("handlers", () => {
       ).rejects.toThrow("Missing comment in onCommentEvent");
     });
 
+    it("ignores deleted comments and handles missing body gracefully", async () => {
+      const { context, redis, reddit } = createMockContext();
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_del", body: "u/mod1", deleted: true },
+        } as unknown as CommentUpdate,
+        context
+      );
+      expect(redis.get).not.toHaveBeenCalled();
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_empty", body: undefined },
+        } as unknown as CommentSubmit,
+        context
+      );
+      expect(reddit.getCommentById).not.toHaveBeenCalled();
+    });
+
     it("detects mentions in CommentSubmit and CommentUpdate", async () => {
       const { context, reddit } = createMockContext();
 
@@ -295,7 +345,7 @@ describe("handlers", () => {
       );
     });
 
-    it("does not touch dedup or leaderboard keys when no moderators are mentioned", async () => {
+    it("fast-paths without reading modlist or dedup keys when requirePrefix is true and no u/ prefix exists", async () => {
       const { context, redis, reddit } = createMockContext();
 
       await onCommentEvent(
@@ -306,9 +356,49 @@ describe("handlers", () => {
         context
       );
 
+      expect(redis.get).not.toHaveBeenCalled();
       expect(redis.set).not.toHaveBeenCalled();
       expect(redis.zIncrBy).not.toHaveBeenCalled();
       expect(reddit.getCommentById).not.toHaveBeenCalled();
+    });
+
+    it("handles undefined excludedMods and trailing commas gracefully", async () => {
+      const { context, reddit } = createMockContext({
+        settings: { excludedMods: undefined as unknown as string },
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_comm123", body: "Hello u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(reddit.getCommentById).toHaveBeenCalledWith("t1_comm123");
+    });
+
+    it("falls back to trigger authorName when fetched object authorName is [deleted]", async () => {
+      const comment = makeMockComment({ authorName: "[deleted]" });
+      const { context, redis, reddit } = createMockContext({
+        comment,
+        settings: { modmailContent: true },
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "real_author" },
+          comment: { id: "t1_comm123", body: "Hello u/mod1" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(redis.zIncrBy).toHaveBeenCalledWith("leaderboard", "real_author", 1);
+      expect(reddit.modMail.createModInboxConversation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bodyMarkdown: expect.stringContaining("* **User:** u/real_author"),
+        })
+      );
     });
 
     it("skips content already marked seen in Redis", async () => {
@@ -420,14 +510,21 @@ describe("handlers", () => {
       );
     });
 
-    it("enforces u/ prefix and exact boundaries when requirePrefix is true", async () => {
+    it("enforces u/ prefix and exact boundaries (including hyphens) when requirePrefix is true", async () => {
       const { context, reddit } = createMockContext({
         mods: "mod1",
         settings: { requirePrefix: true },
       });
 
-      // Should NOT match bare name, partial prefix, or partial suffix
-      for (const body of ["Hey mod1", "Hey u/mod1_bot", "Hey foo_u/mod1", "Hey u/mod1/extra"]) {
+      // Should NOT match bare name, partial prefix, partial suffix, or hyphenated usernames
+      for (const body of [
+        "Hey mod1",
+        "Hey u/mod1_bot",
+        "Hey u/mod1-bot",
+        "Hey foo_u/mod1",
+        "Hey foo-u/mod1",
+        "Hey u/mod1/extra",
+      ]) {
         await onCommentEvent(
           {
             author: { name: "testuser" },
@@ -455,8 +552,8 @@ describe("handlers", () => {
         settings: { requirePrefix: false },
       });
 
-      // Still should not match partial usernames
-      for (const body of ["mod1_bot", "supermod1", "mod1/path"]) {
+      // Still should not match partial or hyphenated usernames
+      for (const body of ["mod1_bot", "mod1-bot", "non-mod1", "supermod1", "mod1/path"]) {
         await onCommentEvent(
           {
             author: { name: "testuser" },
@@ -564,6 +661,35 @@ describe("handlers", () => {
       expect(ctx2.comment.filter).toHaveBeenCalledWith({
         reason: "Mentions moderator u/mod1",
       });
+    });
+
+    it("truncates report and filter reasons to 100 characters on mass mentions", async () => {
+      const manyMods = [
+        "very_long_moderator_one",
+        "very_long_moderator_two",
+        "very_long_moderator_three",
+        "very_long_moderator_four",
+        "very_long_moderator_five",
+      ];
+      const body = manyMods.map((m) => `u/${m}`).join(" ");
+      const { context, reddit, comment } = createMockContext({
+        mods: manyMods.join(","),
+        settings: { reportContent: true, filterContent: true, modmailContent: false },
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_mass", body },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      const reportReason = reddit.report.mock.calls[0][1].reason as string;
+      const filterReason = comment.filter.mock.calls[0][0].reason as string;
+      expect(reportReason.length).toBeLessThanOrEqual(100);
+      expect(reportReason.endsWith(" [Truncated]")).toBe(true);
+      expect(filterReason).toBe(reportReason);
     });
 
     it("uses singular report reason for a single mentioned moderator", async () => {

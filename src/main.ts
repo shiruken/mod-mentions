@@ -20,7 +20,7 @@ Devvit.addTrigger({
 Devvit.addTrigger({
   events: ['CommentSubmit', 'CommentUpdate'],
   onEvent: onCommentEvent
-})
+});
 
 // Generate leaderboard of users with most moderator mentions
 Devvit.addMenuItem({

@@ -20,11 +20,14 @@ const MODLIST_CHANGE_ACTIONS = new Set([
   "reordermoderators",
 ]);
 const TRUNCATION_SUFFIX = " [Truncated]";
+const REPORT_REASON_MAX_LENGTH = 100;
 const MODMAIL_BODY_MAX_LENGTH = 9000;
-const SLACK_CONTEXT_MAX_LENGTH = 3000;
+const SLACK_TEXT_MAX_LENGTH = 3000;
+const DISCORD_CONTENT_MAX_LENGTH = 2000;
 const DISCORD_FIELD_MAX_LENGTH = 1024;
 const ACTION_ATTEMPTS = 2;
 const ACTION_RETRY_DELAY_MS = 1000;
+const USERNAME_PREFIX_REGEX = /(^|[^a-zA-Z0-9_/-])\/?u\//i;
 
 /**
  * Checks post for moderator mentions
@@ -46,7 +49,11 @@ export async function onPostEvent(event: PostSubmit | PostUpdate, context: Trigg
     throw new Error('Missing post in onPostEvent');
   }
 
-  const text = post.title + " " + post.selftext;
+  if (post.deleted) {
+    return;
+  }
+
+  const text = `${post.title ?? ""} ${post.selftext ?? ""}`;
   await checkModMention(post.id, authorName, text, context);
 }
 
@@ -70,7 +77,11 @@ export async function onCommentEvent(event: CommentSubmit | CommentUpdate, conte
     throw new Error('Missing comment in onCommentEvent');
   }
 
-  await checkModMention(comment.id, authorName, comment.body, context);
+  if (comment.deleted) {
+    return;
+  }
+
+  await checkModMention(comment.id, authorName, comment.body ?? "", context);
 }
 
 /**
@@ -88,6 +99,11 @@ async function checkModMention(id: string, authorName: string, text: string, con
     return;
   }
 
+  // Fast path: when u/ prefix is required, skip Redis and regex work if no u/ prefix appears
+  if (settings.requirePrefix && !USERNAME_PREFIX_REGEX.test(text)) {
+    return;
+  }
+
   // Get cached modlist (refreshing directly if empty or expired)
   let moderators = await getModerators(context);
   if (!moderators) {
@@ -96,30 +112,35 @@ async function checkModMention(id: string, authorName: string, text: string, con
   }
 
   // Parse excluded mods
-  const excludedMods = settings.excludedMods.replace(/(\/?u\/)|\s/g, ""); // Strip out user tags and spaces
-  const excludedModsList = (excludedMods == "") ? [] : excludedMods.toLowerCase().split(",");
-  excludedModsList.push('mod-mentions', 'automoderator'); // Always exclude app account and AutoModerator
-  excludedModsList.push(authorName.toLowerCase()); // Skip self-mentions
+  const excludedMods = (settings.excludedMods ?? "").replace(/(\/?u\/)|\s/g, ""); // Strip out user tags and spaces
+  const excludedModsSet = new Set(
+    excludedMods
+      .toLowerCase()
+      .split(",")
+      .filter(Boolean)
+  );
+  excludedModsSet.add('mod-mentions');
+  excludedModsSet.add('automoderator');
+  excludedModsSet.add(authorName.toLowerCase()); // Skip self-mentions
 
   // Identify monitored moderators
-  const modWatchList: string[] = [];
-  moderators.forEach(moderator => {
-    if (!excludedModsList.includes(moderator.toLowerCase())) {
-      modWatchList.push(moderator);
-    }
-  });
+  const modWatchList = moderators.filter(
+    (moderator) => !excludedModsSet.has(moderator.toLowerCase())
+  );
 
   if (!modWatchList.length) {
-    logger.mention.debug(`All moderators are excluded for ${id}: ${excludedModsList.join(', ')}`);
+    logger.mention.debug(
+      `All moderators are excluded for ${id}: ${Array.from(excludedModsSet).join(', ')}`
+    );
     return;
   }
 
   // Check if subreddit moderators are mentioned
   // - Identifies all mentioned moderators
-  // - Requires exact username match (e.g. u/spez does not match u/spez_bot)
+  // - Requires exact username match (e.g. u/spez does not match u/spez_bot or u/spez-bot)
   const mentionedMods = modWatchList.filter(moderator => {
     const search = (settings.requirePrefix ? "" : "?") + escapeRegExp(moderator);
-    const regex = new RegExp(`(^|[^a-zA-Z0-9_\\/])(\\/?u\\/)${search}($|[^a-zA-Z0-9_\\/])`, 'i');
+    const regex = new RegExp(`(^|[^a-zA-Z0-9_\\/-])(\\/?u\\/)${search}($|[^a-zA-Z0-9_\\/-])`, 'i');
     return regex.test(text);
   });
 
@@ -139,7 +160,7 @@ async function checkModMention(id: string, authorName: string, text: string, con
 
   let object: Post | Comment;
   let type: "post" | "comment";
-  if (id.includes("t3_")) {
+  if (id.startsWith("t3_")) {
     object = await context.reddit.getPostById(id);
     type = "post";
   } else {
@@ -147,18 +168,24 @@ async function checkModMention(id: string, authorName: string, text: string, con
     type = "comment";
   }
 
+  const resolvedAuthor =
+    object.authorName && object.authorName !== "[deleted]" ? object.authorName : authorName;
   const formattedMods = formatMods(mentionedMods, "reddit");
   const is_plural = mentionedMods.length > 1;
   const bodyLabel = type === "comment" ? "Comment" : "Body";
   const permalink = `https://www.reddit.com${object.permalink}`;
+  const actionReason = truncateText(
+    `Mentions moderator${is_plural ? "s" : ""} ${formattedMods}`,
+    REPORT_REASON_MAX_LENGTH
+  );
 
-  logger.mention.info(`${object.id} by u/${object.authorName} mentions ${formattedMods}`);
+  logger.mention.info(`${object.id} by u/${resolvedAuthor} mentions ${formattedMods}`);
 
   // Atomically increment user's all-time mention count in Redis
-  const mentionCount = await incrementUserMentionCount(object.authorName, context);
+  const mentionCount = await incrementUserMentionCount(resolvedAuthor, context);
   if (mentionCount > 1) {
     logger.mention.info(
-      `u/${object.authorName} has mentioned r/${object.subredditName} ` +
+      `u/${resolvedAuthor} has mentioned r/${object.subredditName} ` +
       `moderators ${mentionCount.toLocaleString()} times`
     );
   }
@@ -166,7 +193,7 @@ async function checkModMention(id: string, authorName: string, text: string, con
   // Report Content
   if (settings.reportContent) {
     await context.reddit
-      .report(object, { reason: `Mentions moderator${is_plural ? "s" : ""} ${formattedMods}` })
+      .report(object, { reason: actionReason })
       .then(() => logger.action.info(`Reported ${object.id}`))
       .catch((e) => logger.action.error(`Error reporting ${object.id}`, e));
   }
@@ -183,14 +210,14 @@ async function checkModMention(id: string, authorName: string, text: string, con
   if (settings.removeContent) {
     await removeWithRetry(object);
   } else if (settings.filterContent) {
-    await filterWithRetry(object, `Mentions moderator${is_plural ? "s" : ""} ${formattedMods}`);
+    await filterWithRetry(object, actionReason);
   }
 
   // Send Modmail
   if (settings.modmailContent) {
     const repeatNote =
       mentionCount > 1
-        ? `\n\n*u/${object.authorName} has mentioned r/${object.subredditName} ` +
+        ? `\n\n*u/${resolvedAuthor} has mentioned r/${object.subredditName} ` +
           `moderators ${mentionCount.toLocaleString()} times.*`
         : "";
     const modmailFooter =
@@ -200,7 +227,7 @@ async function checkModMention(id: string, authorName: string, text: string, con
       `The moderator${is_plural ? "s" : ""} ${formattedMods} ` +
       `${is_plural ? "have" : "has"} been mentioned in a ${type}:\n\n` +
       `* **Link:** ${permalink}` +
-      `\n* **User:** u/${object.authorName}` +
+      `\n* **User:** u/${resolvedAuthor}` +
       ('title' in object ? `\n* **Title:** ${object.title}` : "") +
       (object.body ? `\n* **${bodyLabel}:**\n${quoteText(truncateText(object.body, MODMAIL_BODY_MAX_LENGTH))}` : "") +
       repeatNote +
@@ -223,25 +250,30 @@ async function checkModMention(id: string, authorName: string, text: string, con
   if (slackURLs.length > 0) {
     const slackRawText =
       `${permalink}\n` +
-      `*User:* <https://www.reddit.com/user/${object.authorName}|u/${object.authorName}>` +
+      `*User:* <https://www.reddit.com/user/${resolvedAuthor}|u/${resolvedAuthor}>` +
       ('title' in object ? `\n*Title:* ${object.title}` : "") +
       (object.body ? `\n*${bodyLabel}:* ${object.body}` : "") +
       (mentionCount > 1
-        ? `\n\n_u/${object.authorName} has mentioned r/${object.subredditName} ` +
+        ? `\n\n_u/${resolvedAuthor} has mentioned r/${object.subredditName} ` +
           `moderators ${mentionCount.toLocaleString()} times_`
         : "");
-    const slackPayload = {
-      text:
-        `The moderator${is_plural ? "s" : ""} ${formattedMods} ` +
+    const slackHeader = truncateText(
+      `The moderator${is_plural ? "s" : ""} ${formatMods(mentionedMods, "slack")} ` +
         `${is_plural ? "have" : "has"} been mentioned in a ${type}`,
+      SLACK_TEXT_MAX_LENGTH
+    );
+    const slackPayload = {
+      text: truncateText(
+        `The moderator${is_plural ? "s" : ""} ${formattedMods} ` +
+          `${is_plural ? "have" : "has"} been mentioned in a ${type}`,
+        SLACK_TEXT_MAX_LENGTH
+      ),
       blocks: [
         {
           type: "section",
           text: {
             type: "mrkdwn",
-            text:
-              `The moderator${is_plural ? "s" : ""} ${formatMods(mentionedMods, "slack")} ` +
-              `${is_plural ? "have" : "has"} been mentioned in a ${type}`
+            text: slackHeader,
           }
         }
       ],
@@ -254,7 +286,7 @@ async function checkModMention(id: string, authorName: string, text: string, con
               elements: [
                 {
                   type: "mrkdwn",
-                  text: truncateText(slackRawText, SLACK_CONTEXT_MAX_LENGTH),
+                  text: truncateText(slackRawText, SLACK_TEXT_MAX_LENGTH),
                 }
               ]
             }
@@ -297,7 +329,7 @@ async function checkModMention(id: string, authorName: string, text: string, con
         },
         {
           name: "User",
-          value: `[u/${object.authorName}](https://www.reddit.com/user/${object.authorName})`,
+          value: `[u/${resolvedAuthor}](https://www.reddit.com/user/${resolvedAuthor})`,
         },
       ],
     };
@@ -319,7 +351,7 @@ async function checkModMention(id: string, authorName: string, text: string, con
     if (mentionCount > 1) {
       embed.footer = {
         text:
-          `u/${object.authorName} has mentioned r/${object.subredditName} ` +
+          `u/${resolvedAuthor} has mentioned r/${object.subredditName} ` +
           `moderators ${mentionCount.toLocaleString()} times`,
       };
     }
@@ -327,9 +359,11 @@ async function checkModMention(id: string, authorName: string, text: string, con
     const discordPayload = {
       username: "Moderator Mentions",
       avatar_url: "https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/icon.png",
-      content:
+      content: truncateText(
         `The moderator${is_plural ? "s" : ""} ${formatMods(mentionedMods, "discord")} ` +
-        `${is_plural ? "have" : "has"} been mentioned in a ${type}`,
+          `${is_plural ? "have" : "has"} been mentioned in a ${type}`,
+        DISCORD_CONTENT_MAX_LENGTH
+      ),
       allowed_mentions: { parse: [] },
       embeds: [embed],
     };
@@ -576,18 +610,18 @@ function truncateText(text: string, maxLength: number): string {
  */
 function formatMods(moderators: string[], format: "reddit" | "slack" | "discord"): string {
   moderators = moderators.map((moderator) => {
-    if (format == "slack") {
+    if (format === "slack") {
       return `<https://www.reddit.com/user/${moderator}|u/${moderator}>`;
-    } else if (format == "discord") {
+    } else if (format === "discord") {
       return `[u/${moderator}](https://www.reddit.com/user/${moderator})`;
     } else {
       return `u/${moderator}`;
     }
   });
 
-  if (moderators.length == 1) {
+  if (moderators.length === 1) {
     return moderators[0];
-  } else if (moderators.length == 2) {
+  } else if (moderators.length === 2) {
     return moderators.join(" and ");
   } else {
     const last = moderators.pop();
