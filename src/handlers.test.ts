@@ -625,6 +625,60 @@ describe("handlers", () => {
       expect(reddit.getCommentById).toHaveBeenCalledWith("t1_match");
     });
 
+    it("detects mentions with Markdown-escaped underscores, hyphens, and slashes", async () => {
+      const { context, reddit } = createMockContext({
+        mods: "the_danish_dane,my-mod,testsub-ModTeam",
+        settings: { requirePrefix: false },
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: {
+            id: "t1_escaped1",
+            body: "okay the\\_danish\\_dane jeg kan også lyve på internettet",
+          },
+        } as unknown as CommentSubmit,
+        context
+      );
+      expect(reddit.getCommentById).toHaveBeenCalledWith("t1_escaped1");
+
+      const ctx2 = createMockContext({
+        mods: "the_danish_dane,my-mod",
+        settings: { requirePrefix: true },
+      });
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: {
+            id: "t1_escaped2",
+            body: "Hey u\\/the\\_danish\\_dane and u/my\\-mod!",
+          },
+        } as unknown as CommentSubmit,
+        ctx2.context
+      );
+      expect(ctx2.reddit.getCommentById).toHaveBeenCalledWith("t1_escaped2");
+      expect(ctx2.reddit.modMail.createModInboxConversation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bodyMarkdown: expect.stringContaining("u/the_danish_dane and u/my-mod"),
+        })
+      );
+
+      // Escaped underscore suffix still does not false-match shorter mod name
+      const ctx3 = createMockContext({
+        mods: "mod1",
+        settings: { requirePrefix: true },
+      });
+      await onCommentEvent(
+        {
+          author: { name: "testuser" },
+          comment: { id: "t1_escaped3", body: "Hey u/mod1\\_bot" },
+        } as unknown as CommentSubmit,
+        ctx3.context
+      );
+      expect(ctx3.reddit.getCommentById).not.toHaveBeenCalled();
+    });
+
     it("detects subreddit-ModTeam mentions", async () => {
       const { context, reddit } = createMockContext({
         mods: "mod1,testsub-ModTeam",

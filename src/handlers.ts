@@ -94,8 +94,11 @@ async function checkModMention(id: string, authorName: string, text: string, con
     return;
   }
 
+  // Normalize Markdown backslash escapes for username characters (e.g. the\_danish\_dane)
+  const normalizedText = text.replace(/\\([_/-])/g, "$1");
+
   // Fast path: when u/ prefix is required, skip Redis and regex work if no u/ prefix appears
-  if (settings.requirePrefix && !USERNAME_PREFIX_REGEX.test(text)) {
+  if (settings.requirePrefix && !USERNAME_PREFIX_REGEX.test(normalizedText)) {
     return;
   }
 
@@ -133,7 +136,7 @@ async function checkModMention(id: string, authorName: string, text: string, con
     return;
   }
 
-  const mentionedMods = findMentionedModerators(text, modWatchList, settings.requirePrefix);
+  const mentionedMods = findMentionedModerators(normalizedText, modWatchList, settings.requirePrefix);
   if (mentionedMods.length === 0) {
     return;
   }
