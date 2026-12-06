@@ -94,6 +94,24 @@ export const configSettings: SettingsFormField[] = [
 ];
 
 /**
+ * Parse comma-separated excluded moderator usernames, stripping u/ prefixes, whitespace, and empty entries
+ * @param excludedMods Optional comma-separated moderator username string
+ * @returns Set of lowercase moderator usernames
+ */
+export function parseExcludedMods(excludedMods?: string): Set<string> {
+  if (!excludedMods) {
+    return new Set();
+  }
+  return new Set(
+    excludedMods
+      .replace(/(\/?u\/)|\s/g, "")
+      .toLowerCase()
+      .split(",")
+      .filter(Boolean)
+  );
+}
+
+/**
  * Parse comma-separated webhook URLs, trimming whitespace and removing empty/duplicate entries
  * @param webhookURL Optional comma-separated webhook URL string
  * @returns Array of unique non-empty webhook URL strings

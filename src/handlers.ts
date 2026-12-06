@@ -1,7 +1,6 @@
-import { Comment, Post } from '@devvit/public-api';
-import type { Context, MenuItemOnPressEvent, TriggerContext } from '@devvit/public-api';
+import type { Comment, Context, MenuItemOnPressEvent, Post, TriggerContext } from '@devvit/public-api';
 import type { AppInstall, AppUpgrade, CommentSubmit, CommentUpdate, ModAction, PostSubmit, PostUpdate } from '@devvit/protos';
-import { getValidatedSettings, hasEnabledActionOrNotification, parseWebhookURLs } from './settings.js';
+import { getValidatedSettings, hasEnabledActionOrNotification, parseExcludedMods } from './settings.js';
 import {
   ensureLegacyUsersMigrated,
   getLeaderboard,
@@ -10,6 +9,7 @@ import {
   markContentSeen,
   storeModerators,
 } from './storage.js';
+import { formatMods, sendMentionNotifications, truncateText } from './notifications.js';
 import { logger } from './logger.js';
 
 const IGNORED_AUTHORS = new Set(["automoderator", "mod-mentions"]);
@@ -19,12 +19,7 @@ const MODLIST_CHANGE_ACTIONS = new Set([
   "removemoderator",
   "reordermoderators",
 ]);
-const TRUNCATION_SUFFIX = " [Truncated]";
 const REPORT_REASON_MAX_LENGTH = 100;
-const MODMAIL_BODY_MAX_LENGTH = 9000;
-const SLACK_TEXT_MAX_LENGTH = 3000;
-const DISCORD_CONTENT_MAX_LENGTH = 2000;
-const DISCORD_FIELD_MAX_LENGTH = 1024;
 const ACTION_ATTEMPTS = 2;
 const ACTION_RETRY_DELAY_MS = 1000;
 const USERNAME_PREFIX_REGEX = /(^|[^a-zA-Z0-9_/-])\/?u\//i;
@@ -85,7 +80,7 @@ export async function onCommentEvent(event: CommentSubmit | CommentUpdate, conte
 }
 
 /**
- * Checks content for moderator mentions and performs actions and 
+ * Checks content for moderator mentions and performs actions and
  * sends notifications according to the installation's app settings
  * @param id Reddit post or comment ID (with 't1_' or 't3_' prefix)
  * @param authorName Author username of the post or comment
@@ -121,19 +116,12 @@ async function checkModMention(id: string, authorName: string, text: string, con
     return;
   }
 
-  // Parse excluded mods
-  const excludedMods = (settings.excludedMods ?? "").replace(/(\/?u\/)|\s/g, ""); // Strip out user tags and spaces
-  const excludedModsSet = new Set(
-    excludedMods
-      .toLowerCase()
-      .split(",")
-      .filter(Boolean)
-  );
+  // Build watch list excluding configured mods, system accounts, and self-mentions
+  const excludedModsSet = parseExcludedMods(settings.excludedMods);
   excludedModsSet.add('mod-mentions');
   excludedModsSet.add('automoderator');
-  excludedModsSet.add(authorLower); // Skip self-mentions
+  excludedModsSet.add(authorLower);
 
-  // Identify monitored moderators
   const modWatchList = moderators.filter(
     (moderator) => !excludedModsSet.has(moderator.toLowerCase())
   );
@@ -145,15 +133,7 @@ async function checkModMention(id: string, authorName: string, text: string, con
     return;
   }
 
-  // Check if subreddit moderators are mentioned
-  // - Identifies all mentioned moderators
-  // - Requires exact username match (e.g. u/spez does not match u/spez_bot or u/spez-bot)
-  const mentionedMods = modWatchList.filter(moderator => {
-    const search = (settings.requirePrefix ? "" : "?") + escapeRegExp(moderator);
-    const regex = new RegExp(`(^|[^a-zA-Z0-9_\\/-])(\\/?u\\/)${search}($|[^a-zA-Z0-9_\\/-])`, 'i');
-    return regex.test(text);
-  });
-
+  const mentionedMods = findMentionedModerators(text, modWatchList, settings.requirePrefix);
   if (mentionedMods.length === 0) {
     return;
   }
@@ -181,11 +161,9 @@ async function checkModMention(id: string, authorName: string, text: string, con
   const resolvedAuthor =
     object.authorName && object.authorName !== "[deleted]" ? object.authorName : authorName;
   const formattedMods = formatMods(mentionedMods, "reddit");
-  const is_plural = mentionedMods.length > 1;
-  const bodyLabel = type === "comment" ? "Comment" : "Body";
-  const permalink = `https://www.reddit.com${object.permalink}`;
+  const isPlural = mentionedMods.length > 1;
   const actionReason = truncateText(
-    `Mentions moderator${is_plural ? "s" : ""} ${formattedMods}`,
+    `Mentions moderator${isPlural ? "s" : ""} ${formattedMods}`,
     REPORT_REASON_MAX_LENGTH
   );
 
@@ -193,8 +171,6 @@ async function checkModMention(id: string, authorName: string, text: string, con
 
   // Atomically increment user's all-time mention count in Redis
   const mentionCount = await incrementUserMentionCount(resolvedAuthor, context);
-  const repeatCountNote =
-    mentionCount > 1 ? ` (${mentionCount.toLocaleString()} moderator mentions)` : "";
   if (mentionCount > 1) {
     logger.mention.info(
       `u/${resolvedAuthor} has mentioned r/${object.subredditName} ` +
@@ -202,7 +178,7 @@ async function checkModMention(id: string, authorName: string, text: string, con
     );
   }
 
-  // Report Content
+  // Execute enabled moderation actions
   if (settings.reportContent) {
     await context.reddit
       .report(object, { reason: actionReason })
@@ -210,7 +186,6 @@ async function checkModMention(id: string, authorName: string, text: string, con
       .catch((e) => logger.action.error(`Error reporting ${object.id}`, e));
   }
 
-  // Lock Content
   if (settings.lockContent) {
     await object
       .lock()
@@ -218,167 +193,31 @@ async function checkModMention(id: string, authorName: string, text: string, con
       .catch((e) => logger.action.error(`Error locking ${object.id}`, e));
   }
 
-  // Remove or Filter Content (with single retry on transient errors)
   if (settings.removeContent) {
-    await removeWithRetry(object);
+    await retryAction({ past: "Removed", gerund: "removing" }, object.id, () => object.remove());
   } else if (settings.filterContent) {
-    await filterWithRetry(object, actionReason);
-  }
-
-  // Send Modmail
-  if (settings.modmailContent) {
-    const modmailFooter =
-      `\n\n*Notification generated by [Moderator Mentions](https://developers.reddit.com/apps/mod-mentions). ` +
-      `Configure settings [here](https://developers.reddit.com/r/${object.subredditName}/apps/mod-mentions).*`;
-    const body =
-      `The moderator${is_plural ? "s" : ""} ${formattedMods} ` +
-      `${is_plural ? "have" : "has"} been mentioned in a ${type}:\n\n` +
-      `* **Link:** ${permalink}` +
-      `\n* **User:** u/${resolvedAuthor}${repeatCountNote}` +
-      ('title' in object ? `\n* **Title:** ${object.title}` : "") +
-      (object.body ? `\n* **${bodyLabel}:**\n${quoteText(truncateText(object.body, MODMAIL_BODY_MAX_LENGTH))}` : "") +
-      modmailFooter;
-    const subjectPrefix = settings.modmailNotification ? "[Notification] " : "";
-
-    await context.reddit.modMail.createModInboxConversation({
-      subredditId: object.subredditId,
-      subject: `${subjectPrefix}Moderator${is_plural ? "s" : ""} Mentioned`,
-      bodyMarkdown: body,
-    })
-    .then(() => logger.notify.info(`Sent modmail about ${object.id}`))
-    .catch((e) => logger.notify.error(`Error sending modmail about ${object.id}`, e));
-  }
-
-  const webhookURLs = parseWebhookURLs(settings.webhookURL);
-
-  // Send to Slack
-  const slackURLs = webhookURLs.filter((u) => u.startsWith("https://hooks.slack.com/"));
-  if (slackURLs.length > 0) {
-    const slackRawText =
-      `*Link:* ${permalink}\n` +
-      `*User:* <https://www.reddit.com/user/${resolvedAuthor}|u/${resolvedAuthor}>${repeatCountNote}` +
-      ('title' in object ? `\n*Title:* ${formatSlackText(object.title)}` : "") +
-      (object.body ? `\n*${bodyLabel}:* ${formatSlackText(object.body)}` : "");
-    const slackHeader = truncateText(
-      `The moderator${is_plural ? "s" : ""} ${formatMods(mentionedMods, "slack")} ` +
-        `${is_plural ? "have" : "has"} been mentioned in a ${type}`,
-      SLACK_TEXT_MAX_LENGTH
+    await retryAction({ past: "Filtered", gerund: "filtering" }, object.id, () =>
+      object.filter({ reason: actionReason })
     );
-    const slackPayload = {
-      text: truncateText(
-        `The moderator${is_plural ? "s" : ""} ${formattedMods} ` +
-          `${is_plural ? "have" : "has"} been mentioned in a ${type}`,
-        SLACK_TEXT_MAX_LENGTH
-      ),
-      blocks: [
-        {
-          type: "section",
-          text: {
-            type: "mrkdwn",
-            text: slackHeader,
-          }
-        }
-      ],
-      attachments: [
-        {
-          color: "#FF4500", // OrangeRed
-          blocks: [
-            {
-              type: "context",
-              elements: [
-                {
-                  type: "mrkdwn",
-                  text: truncateText(slackRawText, SLACK_TEXT_MAX_LENGTH),
-                }
-              ]
-            }
-          ]
-        }
-      ]
-    };
-    const slackBody = JSON.stringify(slackPayload);
-    for (const slackURL of slackURLs) {
-      await fetch(slackURL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: slackBody,
-      })
-        .then((res) => {
-          if (!res.ok) {
-            throw new Error(`HTTP ${res.status} ${res.statusText}`);
-          }
-          logger.notify.info(`Sent Slack message about ${object.id}`);
-        })
-        .catch((e) => logger.notify.error(`Error sending Slack message about ${object.id}`, e));
-    }
   }
 
-  // Send to Discord
-  const discordURLs = webhookURLs.filter((u) => u.startsWith("https://discord.com/api/webhooks/"));
-  if (discordURLs.length > 0) {
-    const embed: {
-      color: number;
-      fields: Array<{ name: string; value: string }>;
-    } = {
-      color: 16729344, // #FF4500 (OrangeRed)
-      fields: [
-        {
-          name: "Link",
-          value: permalink,
-        },
-        {
-          name: "User",
-          value: `[u/${resolvedAuthor}](https://www.reddit.com/user/${resolvedAuthor})${repeatCountNote}`,
-        },
-      ],
-    };
-
-    if ('title' in object) {
-      embed.fields.push({
-        name: "Title",
-        value: truncateText(object.title, DISCORD_FIELD_MAX_LENGTH),
-      });
-    }
-
-    if (object.body) {
-      embed.fields.push({
-        name: bodyLabel,
-        value: truncateText(object.body, DISCORD_FIELD_MAX_LENGTH),
-      });
-    }
-
-    const discordPayload = {
-      username: "Moderator Mentions",
-      avatar_url: "https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/icon.png",
-      content: truncateText(
-        `The moderator${is_plural ? "s" : ""} ${formatMods(mentionedMods, "discord")} ` +
-          `${is_plural ? "have" : "has"} been mentioned in a ${type}`,
-        DISCORD_CONTENT_MAX_LENGTH
-      ),
-      allowed_mentions: { parse: [] },
-      embeds: [embed],
-    };
-
-    const discordBody = JSON.stringify(discordPayload);
-    for (const discordURL of discordURLs) {
-      await fetch(discordURL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: discordBody,
-      })
-        .then((res) => {
-          if (!res.ok) {
-            throw new Error(`HTTP ${res.status} ${res.statusText}`);
-          }
-          logger.notify.info(`Sent Discord message about ${object.id}`);
-        })
-        .catch((e) => logger.notify.error(`Error sending Discord message about ${object.id}`, e));
-    }
-  }
+  // Send enabled notifications (Modmail, Slack, Discord)
+  await sendMentionNotifications(
+    {
+      id: object.id,
+      type,
+      authorName: resolvedAuthor,
+      subredditName: object.subredditName,
+      subredditId: object.subredditId,
+      permalink: `https://www.reddit.com${object.permalink}`,
+      ...('title' in object ? { title: object.title } : {}),
+      body: object.body,
+      mentionedMods,
+      mentionCount,
+    },
+    settings,
+    context
+  );
 }
 
 /**
@@ -478,6 +317,22 @@ export async function onModAction(event: ModAction, context: TriggerContext) {
 }
 
 /**
+ * Return all moderators from `modWatchList` mentioned in `text`.
+ * Requires exact username boundaries (e.g. `u/spez` does not match `u/spez_bot` or `u/spez-bot`).
+ */
+function findMentionedModerators(
+  text: string,
+  modWatchList: string[],
+  requirePrefix: boolean
+): string[] {
+  return modWatchList.filter((moderator) => {
+    const search = (requirePrefix ? "" : "?") + escapeRegExp(moderator);
+    const regex = new RegExp(`(^|[^a-zA-Z0-9_\\/-])(\\/?u\\/)${search}($|[^a-zA-Z0-9_\\/-])`, "i");
+    return regex.test(text);
+  });
+}
+
+/**
  * Refresh cached subreddit modlist.
  * Overwrites Redis only after a successful fetch so failed refreshes preserve the previous cache.
  * @param context A TriggerContext object
@@ -514,41 +369,21 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Remove a post or comment, retrying once after a short delay on transient failure
- * @param object The Post or Comment to remove
+ * Execute a moderation action, retrying once after a short delay on transient failure
  */
-async function removeWithRetry(object: Post | Comment): Promise<void> {
+async function retryAction(
+  verb: { past: string; gerund: string },
+  id: string,
+  action: () => Promise<void>
+): Promise<void> {
   for (let attempt = 1; attempt <= ACTION_ATTEMPTS; attempt++) {
     try {
-      await object.remove();
-      logger.action.info(`Removed ${object.id}`);
+      await action();
+      logger.action.info(`${verb.past} ${id}`);
       return;
     } catch (e) {
       logger.action.error(
-        `Error removing ${object.id} (attempt ${attempt}/${ACTION_ATTEMPTS})`,
-        e
-      );
-      if (attempt < ACTION_ATTEMPTS) {
-        await sleep(ACTION_RETRY_DELAY_MS);
-      }
-    }
-  }
-}
-
-/**
- * Filter a post or comment to the ModQueue, retrying once after a short delay on transient failure
- * @param object The Post or Comment to filter
- * @param reason Moderator-facing reason for filtering
- */
-async function filterWithRetry(object: Post | Comment, reason: string): Promise<void> {
-  for (let attempt = 1; attempt <= ACTION_ATTEMPTS; attempt++) {
-    try {
-      await object.filter({ reason });
-      logger.action.info(`Filtered ${object.id}`);
-      return;
-    } catch (e) {
-      logger.action.error(
-        `Error filtering ${object.id} (attempt ${attempt}/${ACTION_ATTEMPTS})`,
+        `Error ${verb.gerund} ${id} (attempt ${attempt}/${ACTION_ATTEMPTS})`,
         e
       );
       if (attempt < ACTION_ATTEMPTS) {
@@ -565,72 +400,4 @@ async function filterWithRetry(object: Post | Comment, reason: string): Promise<
  */
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/**
- * Escape Slack mrkdwn control characters and convert Reddit Markdown links to Slack `<url|label>` syntax
- * @param text Raw post title or body text
- * @returns Slack mrkdwn-safe string
- */
-function formatSlackText(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "<$2|$1>");
-}
-
-/**
- * Format string as quoted text in Reddit Markdown indented under a list item
- * @param text A string to format as quoted text
- * @returns A string containing quoted text
- */
-function quoteText(text: string): string {
-  return text
-    .trim()
-    .split("\n")
-    .map((line) => (line.length ? `  > ${line}` : "  >"))
-    .join("\n");
-}
-
-/**
- * Truncate text to fit within maxLength, appending an explicit truncation notice when shortened
- * @param text The string to truncate
- * @param maxLength Maximum allowed string length
- * @returns Original string if within limit, or truncated string ending with " [Truncated]"
- */
-function truncateText(text: string, maxLength: number): string {
-  if (text.length <= maxLength) {
-    return text;
-  }
-  return text.slice(0, maxLength - TRUNCATION_SUFFIX.length).trimEnd() + TRUNCATION_SUFFIX;
-}
-
-/**
- * Format usernames for notification messages
- * 
- * Supports Reddit (Modmail), Slack, and Discord formats
- * @param moderators A string array of usernames
- * @param format String specifying the desired output format
- * @returns A string of formatted usernames for display
- */
-function formatMods(moderators: string[], format: "reddit" | "slack" | "discord"): string {
-  moderators = moderators.map((moderator) => {
-    if (format === "slack") {
-      return `<https://www.reddit.com/user/${moderator}|u/${moderator}>`;
-    } else if (format === "discord") {
-      return `[u/${moderator}](https://www.reddit.com/user/${moderator})`;
-    } else {
-      return `u/${moderator}`;
-    }
-  });
-
-  if (moderators.length === 1) {
-    return moderators[0];
-  } else if (moderators.length === 2) {
-    return moderators.join(" and ");
-  } else {
-    const last = moderators.pop();
-    return moderators.join(", ") + ", and " + last;
-  }
 }

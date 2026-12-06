@@ -3,6 +3,7 @@ import {
   configSettings,
   getValidatedSettings,
   hasEnabledActionOrNotification,
+  parseExcludedMods,
   parseWebhookURLs,
 } from "./settings.js";
 import type { Devvit, SettingsFormField, TriggerContext } from "@devvit/public-api";
@@ -80,6 +81,20 @@ describe("settings", () => {
     expect(webhookURL).toBeDefined();
     expect(webhookURL?.type).toBe("string");
     expect(webhookURL?.defaultValue).toBe("");
+  });
+
+  describe("parseExcludedMods", () => {
+    it("returns empty set for undefined, empty, or whitespace input", () => {
+      expect(parseExcludedMods(undefined)).toEqual(new Set());
+      expect(parseExcludedMods("")).toEqual(new Set());
+      expect(parseExcludedMods(" ,  , ")).toEqual(new Set());
+    });
+
+    it("strips u/ prefixes, trims whitespace, lowercases, and ignores empty entries", () => {
+      expect(parseExcludedMods(" u/ModOne , /u/ModTwo, ModThree , ")).toEqual(
+        new Set(["modone", "modtwo", "modthree"])
+      );
+    });
   });
 
   describe("parseWebhookURLs", () => {
