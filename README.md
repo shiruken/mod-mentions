@@ -21,6 +21,7 @@ Get notified about moderator username mentions in your subreddit and (optionally
 
 * **Require u/ prefix:** Mentions must contain the `u/` username-linking prefix to trigger an action or notification. Disable to check for any username mention regardless of the presence of the prefix (vulnerable to false positives if moderator usernames are common words).
   * When enabled, "Hey u/spez" will trigger the app but "Hey spez" will not. When disabled, both phrases will trigger the app.
+* **Ignore Moderators:** Ignore mentions made by subreddit moderators (self-mentions are always ignored)
 * **Excluded Moderators:** Ignore mentions of these moderators, entered as a comma-separated list (e.g. `spez, kn0thing, KeyserSosa`)
   * AutoModerator and the app account (`u/mod-mentions`) are automatically excluded
 * **Actions:** Moderator actions (report, filter to ModQueue, lock, and remove) to take on content that mentions a subreddit moderator

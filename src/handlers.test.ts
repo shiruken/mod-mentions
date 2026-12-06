@@ -20,6 +20,7 @@ import type { Settings } from "./types.js";
 
 const DEFAULT_SETTINGS: Settings = {
   requirePrefix: true,
+  ignoreMods: false,
   excludedMods: "",
   reportContent: false,
   filterContent: false,
@@ -467,6 +468,55 @@ describe("handlers", () => {
           context
         )
       ).rejects.toThrow(/Error fetching modlist for r\/testsub after \d+ms \(0 fetched\): Error: API down/);
+    });
+
+    it("ignores mentions authored by subreddit moderators when ignoreMods is enabled", async () => {
+      const { context, redis, reddit } = createMockContext({
+        mods: "ModOne,mod2,testsub-ModTeam",
+        settings: { ignoreMods: true },
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "modone" },
+          comment: { id: "t1_modauthor", body: "Hey u/mod2" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(redis.set).not.toHaveBeenCalled();
+      expect(redis.zIncrBy).not.toHaveBeenCalled();
+      expect(reddit.getCommentById).not.toHaveBeenCalled();
+      expect(console.debug).toHaveBeenCalledWith(
+        "[debug] [mention] Ignoring t1_modauthor by moderator u/modone"
+      );
+
+      // Non-moderator mentions still trigger when ignoreMods is enabled
+      await onCommentEvent(
+        {
+          author: { name: "regular_user" },
+          comment: { id: "t1_nonmod", body: "Hey u/mod2" },
+        } as unknown as CommentSubmit,
+        context
+      );
+      expect(reddit.getCommentById).toHaveBeenCalledWith("t1_nonmod");
+    });
+
+    it("triggers on mentions authored by other moderators when ignoreMods is disabled", async () => {
+      const { context, reddit } = createMockContext({
+        mods: "mod1,mod2,testsub-ModTeam",
+        settings: { ignoreMods: false },
+      });
+
+      await onCommentEvent(
+        {
+          author: { name: "mod1" },
+          comment: { id: "t1_modping", body: "Hey u/mod2" },
+        } as unknown as CommentSubmit,
+        context
+      );
+
+      expect(reddit.getCommentById).toHaveBeenCalledWith("t1_modping");
     });
 
     it("excludes configured mods, AutoModerator, mod-mentions, and self-mentions", async () => {

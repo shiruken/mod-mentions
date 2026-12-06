@@ -6,6 +6,8 @@ export type Settings = {
   excludedMods: string;
   /** Mentions must contain the u/ prefix */
   requirePrefix: boolean;
+  /** Ignore mentions authored by subreddit moderators */
+  ignoreMods: boolean;
   /** Enable content reporting */
   reportContent: boolean;
   /** Enable content filtering to ModQueue */

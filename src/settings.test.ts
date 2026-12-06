@@ -21,9 +21,10 @@ function findNamedField(name: string): NamedFormField | undefined {
 
 describe("settings", () => {
   it("defines the expected configuration fields and defaults", () => {
-    expect(configSettings).toHaveLength(5);
+    expect(configSettings).toHaveLength(6);
     expect(configSettings.map((field) => field.label)).toEqual([
       "Require u/ prefix",
+      "Ignore Moderators",
       "Excluded Moderators",
       "Actions",
       "Modmail",
@@ -34,6 +35,11 @@ describe("settings", () => {
     expect(requirePrefix).toBeDefined();
     expect(requirePrefix?.type).toBe("boolean");
     expect(requirePrefix?.defaultValue).toBe(true);
+
+    const ignoreMods = findNamedField("ignoreMods");
+    expect(ignoreMods).toBeDefined();
+    expect(ignoreMods?.type).toBe("boolean");
+    expect(ignoreMods?.defaultValue).toBe(false);
 
     const excludedMods = findNamedField("excludedMods");
     expect(excludedMods).toBeDefined();
@@ -157,6 +163,7 @@ describe("settings", () => {
   describe("hasEnabledActionOrNotification", () => {
     const baseSettings = {
       requirePrefix: true,
+      ignoreMods: false,
       excludedMods: "",
       reportContent: false,
       filterContent: false,
@@ -191,6 +198,7 @@ describe("settings", () => {
     it("loads and returns all settings from context", async () => {
       const stored = {
         requirePrefix: true,
+        ignoreMods: false,
         excludedMods: "",
         reportContent: false,
         filterContent: false,

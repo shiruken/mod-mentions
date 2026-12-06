@@ -111,6 +111,16 @@ async function checkModMention(id: string, authorName: string, text: string, con
     moderators = await refreshModerators(context);
   }
 
+  // Optionally ignore mentions authored by subreddit moderators
+  const authorLower = authorName.toLowerCase();
+  if (
+    settings.ignoreMods &&
+    moderators.some((moderator) => moderator.toLowerCase() === authorLower)
+  ) {
+    logger.mention.debug(`Ignoring ${id} by moderator u/${authorName}`);
+    return;
+  }
+
   // Parse excluded mods
   const excludedMods = (settings.excludedMods ?? "").replace(/(\/?u\/)|\s/g, ""); // Strip out user tags and spaces
   const excludedModsSet = new Set(
@@ -121,7 +131,7 @@ async function checkModMention(id: string, authorName: string, text: string, con
   );
   excludedModsSet.add('mod-mentions');
   excludedModsSet.add('automoderator');
-  excludedModsSet.add(authorName.toLowerCase()); // Skip self-mentions
+  excludedModsSet.add(authorLower); // Skip self-mentions
 
   // Identify monitored moderators
   const modWatchList = moderators.filter(

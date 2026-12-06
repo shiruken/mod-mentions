@@ -10,6 +10,13 @@ export const configSettings: SettingsFormField[] = [
     defaultValue: true,
   },
   {
+    type: 'boolean',
+    name: 'ignoreMods',
+    label: 'Ignore Moderators',
+    helpText: 'Ignore mentions made by subreddit moderators',
+    defaultValue: false,
+  },
+  {
     type: 'string',
     name: 'excludedMods',
     label: 'Excluded Moderators',
