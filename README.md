@@ -17,7 +17,7 @@ Get notified about moderator username mentions in your subreddit and (optionally
 
 ## Installation Settings
 
-![Screenshot of Installation Settings](https://github.com/user-attachments/assets/8b881107-6179-49ce-afa1-9e41e20de2e6)
+![Screenshot of Installation Settings](https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/settings.png)
 
 * **Require u/ prefix:** Mentions must contain the `u/` username-linking prefix to trigger an action or notification. Disable to check for any username mention regardless of the presence of the prefix (vulnerable to false positives if moderator usernames are common words).
   * When enabled, "Hey u/spez" will trigger the app but "Hey spez" will not. When disabled, both phrases will trigger the app.
@@ -37,15 +37,15 @@ Get notified about moderator username mentions in your subreddit and (optionally
 
 ### Modmail
 
-![Modmail Example](https://github.com/shiruken/mod-mentions/assets/867617/bb89c958-2dad-4f3e-9945-d102ceb718a2)
+![Modmail Example](https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/modmail.png)
 
 ### Slack
 
-![Slack Example](https://github.com/shiruken/mod-mentions/assets/867617/327884e3-ca20-4f77-b5aa-47506a1c58dd)
+![Slack Example](https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/slack.png)
 
 ### Discord
 
-![Discord Example](https://github.com/shiruken/mod-mentions/assets/867617/337cee69-c9da-4e9b-b6b0-73eda2efe90f)
+![Discord Example](https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/discord.png)
 
 ## Menu Action
 
@@ -53,7 +53,7 @@ Get notified about moderator username mentions in your subreddit and (optionally
 
 This action appears under the moderator menu for the subreddit. It generates a leaderboard listing the *users* that have mentioned the most moderators.
 
-![Screenshot of 'Mod Mentions Leaderboard' Menu Action](https://github.com/user-attachments/assets/25da0405-eca7-4c1a-b9a4-4180a82472f8) ![Screenshot of 'Mod Mentions Leaderboard' Modmail Message](https://github.com/shiruken/mod-mentions/assets/867617/6ee19879-6882-419a-8750-9d8331e9995c)
+![Screenshot of 'Mod Mentions Leaderboard' Modmail Message](https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/leaderboard.png)
 
 ## Changelog
 
