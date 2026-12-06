@@ -56,27 +56,16 @@ This action appears under the moderator menu for the subreddit. It generates a l
 
 ![Screenshot of 'Mod Mentions Leaderboard' Modmail Message](https://raw.githubusercontent.com/shiruken/mod-mentions/main/assets/leaderboard.png)
 
-## Changelog
+## Recent Updates (v1.4)
 
-*[View Releases on GitHub](https://github.com/shiruken/mod-mentions/releases)*
+* Add option to filter posts and comments to the ModQueue for review
+* Add option to ignore mentions made by subreddit moderators
+* Add option to route Modmails into the Notifications folder
+* Support multiple comma-separated Slack and Discord webhook URLs
+* Improved Modmail, Slack, and Discord message formatting
+* Improved mention detection for hyphenated usernames and escaped characters
 
-* v1.3
-  * Detect all mentioned moderators
-* v1.2
-  * Ignore self-mentions
-  * Modmail notifications routed into Inbox rather than Mod Discussions
-  * Improved robustness of username detection
-* v1.0
-  * Include `subreddit-ModTeam` account
-  * Add setting to disable `u/` prefix when detecting mentions
-  * Improved robustness of username detection
-* v0.9
-  * Improve readability of Modmail and Slack notifications
-  * Send Modmail messages via conversation rather than Mod Discussion
-  * Added Terms of Service and Privacy Policy
-  * Major refactor to minimize API calls to avoid rate limits
-* v0.8
-  * Initial Release
+*[View full release history on GitHub](https://github.com/shiruken/mod-mentions/releases)*
 
 ## Links
 
