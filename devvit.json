@@ -26,5 +26,8 @@
       "onPostSubmit",
       "onPostUpdate"
     ]
+  },
+  "dev": {
+    "subreddit": "mod_mentions_dev"
   }
 }
