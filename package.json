@@ -1,7 +1,7 @@
 {
   "private": true,
   "name": "mod-mentions",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "license": "BSD-3-Clause",
   "type": "module",
   "dependencies": {
@@ -9,7 +9,7 @@
   },
   "devDependencies": {
     "@vitest/coverage-v8": "5.1.2",
-    "devvit": "^0.15.8",
+    "devvit": "0.15.8",
     "typescript": "npm:@typescript/typescript6@6.0.2",
     "vitest": "5.1.2"
   },
